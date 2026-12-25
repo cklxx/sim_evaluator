@@ -268,24 +268,24 @@ def test_cli_end_to_end_canonical_cuda_mode(tmp_path: Path) -> None:
                 {
                     "callwatch": {"relative_file_path": "gt_0_cw.json"},
                     "nsys": {"relative_file_path": "gt_0.sqlite"},
-                    "code_diff": "",
+                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
                 },
                 {
                     "callwatch": {"relative_file_path": "gt_1_cw.json"},
                     "nsys": {"relative_file_path": "gt_1.sqlite"},
-                    "code_diff": "",
+                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
                 },
             ],
             "simulated": [
                 {
                     "callwatch": {"relative_file_path": "sim_0_cw.json"},
                     "nsys": {"relative_file_path": "sim_0.sqlite"},
-                    "code_diff": "",
+                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
                 },
                 {
                     "callwatch": {"relative_file_path": "sim_1_cw.json"},
                     "nsys": {"relative_file_path": "sim_1.sqlite"},
-                    "code_diff": "",
+                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
                 },
             ],
         },

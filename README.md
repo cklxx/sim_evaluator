@@ -9,11 +9,20 @@ AI Infra 仿真通用评估器的独立 Python 实现。本仓库仅包含与具
 
 | 模块 | 覆盖内容 |
 | --- | --- |
-| 类型与校验 | `AIInfraSimResult`、`EvaluatorSpec`、`CompareCase`、`ComparableFeature`、`MetricValue`、`ValidateEvaluationInputs` |
-| 内置指标 | `FeaturewiseGini`、`StructuralDiff`、`ScalarMean`、`ScalarStddev`、`ScalarCV`、`Dot` |
-| 评估编排 | 整组本征波动、逐参考择优、平局最小索引、$N$ 次统计、全指标点积、严格失败传播 |
-| 数据适配器 | `callwatch/1` JSON、`nsys-timeline/1` JSON、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)`、`code_diff` |
+| 类型与校验 | `AIInfraSimResult`、`ExecutedCodeDiffData`、`EvaluatorSpec`、`CompareCase`、`ComparableFeature`、`MetricValue`、`ValidateEvaluationInputs` |
+| 内置指标 | `FeaturewiseGini`、`StructuralDiff`、`ScalarMean`、`ScalarStddev`、`ScalarCV`、同 tag 校验 `Dot` |
+| 评估编排 | 整组本征波动、逐参考择优、平局最小索引、$N$ 次统计、全指标同 tag 点积、严格失败传播 |
+| 数据适配器 | `callwatch/1` JSON、`nsys-timeline/1` JSON、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)`、归一化代码改动比例（`code_diff` + `repomix_line_count`） |
 | 易用与可视化 | `from-dir` 目录自动发现、Markdown 汇总表输出、`perfetto` 双轨 `.json.gz` 导出 |
+
+## 四项通用指标
+
+| 指标名 | MetricId | Tag | 语义摘要 |
+| --- | --- | --- | --- |
+| 调用栈差异 | `callwatch_stack_distance` | `distance` | `FeaturewiseGini` 逐调用栈等权比较出现与次数 |
+| 调用顺序差异 | `callwatch_call_order_distance` | `distance` | `StructuralDiff` 联合折叠后比较有序调用模式及次数 |
+| 执行事件结构差异 | `nsys_structure_distance` | `distance` | `StructuralDiff` 比较底层执行事件结构特征及次数 |
+| 执行代码改动比例 | `executed_code_line_difference` | `distance` | $(A + D) / (L_{gt} + L_{sim})$，新增删除行除以两侧 repomix 源码总行数 |
 
 ## 安装
 
@@ -44,7 +53,7 @@ sim-evaluator from-dir ./eval_bundle \
 支持的文件后缀自动识别：
 - Callwatch：`*_cw.json`、`*_callwatch.json`、`*.callwatch.json`
 - NSYS / CUDA Trace：`*.nsys-rep`、`*.sqlite`、`*_nsys.json`、`*.jsonl`、`*.jsonl.gz`
-- 可选代码差异：`*.diff`、`*.patch`
+- 可选代码差异与篇幅：`*.diff`、`*.patch`、`*_repomix.{txt,md,xml}`（或 `--repomix-lines` / `--no-code-diff`）
 
 ### 2. 导出 Perfetto 双轨对比 Trace
 
@@ -86,8 +95,9 @@ sim-evaluator request.json --nsys-mode canonical_cuda --nsys-thread cuda_runtime
 
 - `ground_truth` 与 `simulated` 等长且 $N \ge 2$。
 - 全部 $2N$ 次运行的 `callwatch` 与 `nsys` 相对路径均互不相同，且位于 `extra_data_root_dir` 之下。
-- `spec.metric_ids` 非空、无重复；`spec.weights` 非负有限且和为 `1.0`。
-- `MetricValue` 的 tag 严格遵循契约拼写：`distance`、`simularity`、`bigger_is_better`、`smaller_is_better`。
+- `AIInfraExecResult` 的代码差异采用 `OptExecutedCodeDiffMixin`：`code_diff: {"code_diff": str, "repomix_line_count": int}` 或 `no_code_diff: null`（参与 `executed_code_line_difference` 时须提供 `ExecutedCodeDiffData`）。
+- `spec.metric_ids` 非空、无重复；`spec.weights` 非负有限且和为 `1.0`；参与 `Dot` 的全部 `MetricValue` 必须同 tag，禁止混合 tag。
+- `MetricValue` 的四个 tag 为：`distance`、`similarity`、`bigger_is_better`、`smaller_is_better`（仅 `distance` 与 `similarity` 限定在 `[0, 1]`）。
 
 ## 测试与静态检查
 

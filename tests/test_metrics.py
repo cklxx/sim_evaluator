@@ -37,21 +37,25 @@ def _brute_force_featurewise_gini(features: list[MultiSetFeature[str | int]]) ->
 class TestMetricValue:
     def test_valid_tags_and_directions(self) -> None:
         d = MetricValue.distance(0.25)
-        s = MetricValue.simularity(0.75)
+        s = MetricValue.similarity(0.75)
         b = MetricValue.bigger_is_better(12.5, unit="ops/s")
         sm = MetricValue.smaller_is_better(0.0, unit="ms")
         assert d.prefers_smaller is True
         assert s.prefers_smaller is False
         assert b.prefers_smaller is False
         assert sm.prefers_smaller is True
-        assert s.tag == "simularity"
+        assert s.tag == "similarity"
+
+    def test_rejects_legacy_misspelled_simularity_tag(self) -> None:
+        with pytest.raises(ValueError, match="Unsupported MetricValue tag"):
+            MetricValue(tag="simularity", value=0.5)  # type: ignore[arg-type]
 
     @pytest.mark.parametrize("bad", [-0.01, 1.01, float("nan"), float("inf"), float("-inf")])
-    def test_distance_and_simularity_bounds(self, bad: float) -> None:
+    def test_distance_and_similarity_bounds(self, bad: float) -> None:
         with pytest.raises(ValueError):
             MetricValue.distance(bad)
         with pytest.raises(ValueError):
-            MetricValue.simularity(bad)
+            MetricValue.similarity(bad)
 
     @pytest.mark.parametrize("bad", [-1e-9, float("nan"), float("inf"), float("-inf")])
     def test_unbounded_nonnegative_tags(self, bad: float) -> None:
@@ -198,25 +202,58 @@ class TestScalarMetrics:
 
 class TestDotAndSummarize:
     def test_dot_normalizes_weights_without_scaling_values(self) -> None:
-        # Unnormalized weights [2, 6] -> [0.25, 0.75]; values include > 1.0
-        res = dot([10.0, 2.0], [2.0, 6.0])
+        # Unnormalized weights [2, 6] -> [0.25, 0.75]; bigger_is_better values > 1.0 stay unscaled
+        res = dot(
+            [MetricValue.bigger_is_better(10.0), MetricValue.bigger_is_better(2.0)],
+            [2.0, 6.0],
+        )
         assert math.isclose(res, 10.0 * 0.25 + 2.0 * 0.75, rel_tol=0.0, abs_tol=1e-12)
 
+    def test_dot_supports_all_four_homogeneous_tags(self) -> None:
+        assert math.isclose(
+            dot([MetricValue.distance(0.2), MetricValue.distance(0.8)], [0.5, 0.5]),
+            0.5,
+            abs_tol=1e-12,
+        )
+        assert math.isclose(
+            dot([MetricValue.similarity(0.9), MetricValue.similarity(0.5)], [0.25, 0.75]),
+            0.6,
+            abs_tol=1e-12,
+        )
+        assert math.isclose(
+            dot(
+                [MetricValue.smaller_is_better(4.0), MetricValue.smaller_is_better(12.0)],
+                [1.0, 3.0],
+            ),
+            10.0,
+            abs_tol=1e-12,
+        )
+
     def test_dot_allows_individual_zero_weight(self) -> None:
-        res = dot([99.0, 4.5], [0.0, 3.0])
+        res = dot(
+            [MetricValue.smaller_is_better(99.0), MetricValue.smaller_is_better(4.5)],
+            [0.0, 3.0],
+        )
         assert math.isclose(res, 4.5, rel_tol=0.0, abs_tol=1e-12)
 
+    def test_dot_rejects_mixed_tags_and_bare_floats(self) -> None:
+        with pytest.raises(ValueError, match="same tag"):
+            dot([MetricValue.distance(0.2), MetricValue.similarity(0.8)], [0.5, 0.5])
+        with pytest.raises(ValueError, match="same tag"):
+            dot([MetricValue.distance(0.2), MetricValue.smaller_is_better(0.2)], [0.5, 0.5])
+        with pytest.raises(TypeError, match="MetricValue"):
+            dot([0.2, 0.8], [0.5, 0.5])  # type: ignore[list-item]
+
     def test_dot_rejects_all_zero_negative_and_non_finite(self) -> None:
+        vals = [MetricValue.smaller_is_better(1.0), MetricValue.smaller_is_better(2.0)]
         with pytest.raises(ValueError, match="strictly positive"):
-            dot([1.0, 2.0], [0.0, 0.0])
+            dot(vals, [0.0, 0.0])
         with pytest.raises(ValueError, match="non-negative"):
-            dot([1.0, 2.0], [-0.1, 1.1])
+            dot(vals, [-0.1, 1.1])
         with pytest.raises(ValueError, match="finite"):
-            dot([float("nan"), 1.0], [0.5, 0.5])
-        with pytest.raises(ValueError, match="finite"):
-            dot([1.0, 2.0], [float("inf"), 0.5])
+            dot(vals, [float("inf"), 0.5])
         with pytest.raises(ValueError, match="equal length"):
-            dot([1.0], [0.5, 0.5])
+            dot([MetricValue.distance(0.5)], [0.5, 0.5])
         with pytest.raises(ValueError, match="non-empty"):
             dot([], [])
 
@@ -236,4 +273,4 @@ class TestDotAndSummarize:
         with pytest.raises(ValueError):
             summarize_metric_values([])
         with pytest.raises(ValueError, match="homogeneous tags"):
-            summarize_metric_values([MetricValue.distance(0.1), MetricValue.simularity(0.9)])
+            summarize_metric_values([MetricValue.distance(0.1), MetricValue.similarity(0.9)])

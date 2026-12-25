@@ -6,9 +6,10 @@ from collections.abc import Iterator, Mapping
 
 from .adapters import (
     NsysParseMode,
+    PairDiffResolver,
     extract_callwatch_call_order_feature,
     extract_callwatch_stack_feature,
-    extract_executed_code_diff_feature,
+    make_executed_code_diff_metric,
     make_nsys_structure_extractor,
 )
 from .types import BUILTIN_CALC_METRIC_NAMES, MetricFunction, MetricId
@@ -76,6 +77,7 @@ def default_evaluator_methods(
     *,
     nsys_thread_name: str | None = None,
     nsys_mode: NsysParseMode = "raw_threads",
+    code_diff_pair_resolver: PairDiffResolver | None = None,
 ) -> EvaluatorMethods:
     """Return an `EvaluatorMethods` registry with the 4 standard formal-spec metrics."""
     return EvaluatorMethods(
@@ -95,9 +97,8 @@ def default_evaluator_methods(
                 ),
                 calc_metric="StructuralDiff",
             ),
-            "executed_code_line_difference": MetricFunction(
-                extractor=extract_executed_code_diff_feature,
-                calc_metric="FeaturewiseGini",
+            "executed_code_line_difference": make_executed_code_diff_metric(
+                pair_diff_resolver=code_diff_pair_resolver,
             ),
         }
     )

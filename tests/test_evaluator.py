@@ -34,7 +34,7 @@ def _make_runs(
         AIInfraExecResult(
             callwatch=CallwatchData(f"gt_{i}_cw.json"),
             nsys=NsysData(f"gt_{i}_nsys.json"),
-            code_diff="",
+            code_diff=None,
             extra=extra,
         )
         for i, extra in enumerate(gt_extras)
@@ -43,7 +43,7 @@ def _make_runs(
         AIInfraExecResult(
             callwatch=CallwatchData(f"sim_{i}_cw.json"),
             nsys=NsysData(f"sim_{i}_nsys.json"),
-            code_diff="",
+            code_diff=None,
             extra=extra,
         )
         for i, extra in enumerate(sim_extras)
@@ -76,50 +76,152 @@ def _extra_extractor(key: str):
 
 class TestEvaluateGeneralMetrics:
     def test_different_metrics_select_different_gt_and_aggregate_n_runs(self) -> None:
-        # N = 3 runs
-        # Metric A (FeaturewiseGini -> distance, smaller is better):
+        # N = 3 runs, two homogeneous-tag (`distance`) metrics selecting DIFFERENT GT indices:
+        # Metric A (`set_a`, FeaturewiseGini -> distance):
         #   gt_0: {"a": 10}, gt_1: {"b": 10}, gt_2: {"c": 10}
-        #   sim_0: {"b": 10} -> matches gt_1 (distance 0.0, others 1.0)
-        #   sim_1: {"c": 10} -> matches gt_2 (distance 0.0, others 1.0)
-        #   sim_2: {"a": 5, "b": 5} -> vs gt_0: (|10-5|/15 + 1)/2 = 2/3,
-        #                              vs gt_1: (|10-5|/15 + 1)/2 = 2/3 (TIE -> gt_0!),
-        #                              vs gt_2: 1.0
-        # Metric B (ScalarStddev -> smaller_is_better, with scalar_mean):
-        #   gt_0: 100.0, gt_1: 10.0, gt_2: 50.0 -> gt mean = 160/3
-        #   sim_0: 98.0 -> best vs gt_0 (|100-98|/2 = 1.0)  [DIFFERENT GT from Metric A's gt_1!]
-        #   sim_1: 12.0 -> best vs gt_1 (|10-12|/2 = 1.0)   [DIFFERENT GT from Metric A's gt_2!]
-        #   sim_2: 54.0 -> best vs gt_2 (|50-54|/2 = 2.0)   [DIFFERENT GT from Metric A's gt_0!]
+        #   sim_0: {"b": 10} -> best gt_1 (0.0)
+        #   sim_1: {"c": 10} -> best gt_2 (0.0)
+        #   sim_2: {"a": 5, "b": 5} -> vs gt_0: 2/3, vs gt_1: 2/3 (TIE -> gt_0!), vs gt_2: 1.0
+        # Metric B (`set_b`, FeaturewiseGini -> distance):
+        #   gt_0: {"x": 10}, gt_1: {"y": 10}, gt_2: {"z": 10}
+        #   sim_0: {"x": 10} -> best gt_0 (0.0)  [DIFFERENT GT from Metric A's gt_1!]
+        #   sim_1: {"y": 10} -> best gt_1 (0.0)  [DIFFERENT GT from Metric A's gt_2!]
+        #   sim_2: {"z": 10} -> best gt_2 (0.0)  [DIFFERENT GT from Metric A's gt_0!]
         gt_extras: list[dict[str, object]] = [
             {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 10})),
-                "lat": ComparableFeature.float_feature(100.0, unit="ms"),
+                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 10})),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 10})),
             },
             {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
-                "lat": ComparableFeature.float_feature(10.0, unit="ms"),
+                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 10})),
             },
             {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
-                "lat": ComparableFeature.float_feature(50.0, unit="ms"),
+                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"z": 10})),
             },
         ]
         sim_extras: list[dict[str, object]] = [
             {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
-                "lat": ComparableFeature.float_feature(98.0, unit="ms"),
+                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 10})),
             },
             {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
-                "lat": ComparableFeature.float_feature(12.0, unit="ms"),
+                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 10})),
             },
             {
-                "set": ComparableFeature.set_feature(
+                "set_a": ComparableFeature.set_feature(
                     MultiSetFeature.from_counts({"a": 5, "b": 5})
                 ),
-                "lat": ComparableFeature.float_feature(54.0, unit="ms"),
+                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"z": 10})),
             },
         ]
 
+        methods = EvaluatorMethods(
+            {
+                "set_a": MetricFunction(
+                    extractor=_extra_extractor("set_a"),
+                    calc_metric="FeaturewiseGini",
+                ),
+                "set_b": MetricFunction(
+                    extractor=_extra_extractor("set_b"),
+                    calc_metric="FeaturewiseGini",
+                ),
+            }
+        )
+        spec = EvaluatorSpec(metric_ids=["set_a", "set_b"], weights=[0.25, 0.75])
+        outcome = evaluate_general_metrics(
+            result=_make_runs(gt_extras, sim_extras),
+            spec=spec,
+            methods=methods,
+            extra_data_root_dir=".",
+        )
+
+        assert outcome.is_ok and outcome.report is not None
+        report = outcome.report
+        assert list(report.metrics.keys()) == ["set_a", "set_b"]
+
+        m_a = report.metrics["set_a"]
+        m_b = report.metrics["set_b"]
+
+        # Verify different metrics chose different GT indices on every run
+        assert [r.ground_truth_index for r in m_a.comparison_runs] == [1, 2, 0]
+        assert [r.ground_truth_index for r in m_b.comparison_runs] == [0, 1, 2]
+
+        # Verify tie-break on sim_2 for set_a: candidates[0] == candidates[1] == 2/3 -> picked 0
+        assert math.isclose(m_a.comparison_runs[2].candidates[0].value, 2.0 / 3.0)
+        assert math.isclose(m_a.comparison_runs[2].candidates[1].value, 2.0 / 3.0)
+        assert m_a.comparison_runs[2].ground_truth_index == 0
+
+        # Non-scalar metrics have scalar means = None
+        assert m_a.ground_truth_scalar_mean is None
+        assert m_a.simulated_scalar_mean is None
+
+        # Verify cross-metric Dot total scores carried identically by both MetricEvaluations
+        expected_totals = [0.0, 0.0, 0.25 * (2.0 / 3.0)]
+        assert m_a.comparison_total_scores == m_b.comparison_total_scores
+        assert m_a.ground_truth_total_score == m_b.ground_truth_total_score
+        assert m_a.simulated_total_score == m_b.simulated_total_score
+        for got, exp in zip(m_a.comparison_total_scores.values, expected_totals, strict=True):
+            assert math.isclose(got, exp, abs_tol=1e-12)
+        exp_t_mean = sum(expected_totals) / 3.0
+        exp_t_std = math.sqrt(sum((x - exp_t_mean) ** 2 for x in expected_totals) / 3.0)
+        assert math.isclose(m_a.comparison_total_scores.mean, exp_t_mean, abs_tol=1e-12)
+        assert math.isclose(m_a.comparison_total_scores.stddev, exp_t_std, abs_tol=1e-12)
+
+    def test_scalar_metrics_populate_scalar_means_and_aggregate_same_tag(self) -> None:
+        gt_extras: list[dict[str, object]] = [
+            {"lat": ComparableFeature.float_feature(100.0, unit="ms")},
+            {"lat": ComparableFeature.float_feature(10.0, unit="ms")},
+            {"lat": ComparableFeature.float_feature(50.0, unit="ms")},
+        ]
+        sim_extras: list[dict[str, object]] = [
+            {"lat": ComparableFeature.float_feature(98.0, unit="ms")},
+            {"lat": ComparableFeature.float_feature(12.0, unit="ms")},
+            {"lat": ComparableFeature.float_feature(54.0, unit="ms")},
+        ]
+        methods = EvaluatorMethods(
+            {
+                "lat_std": MetricFunction(
+                    extractor=_extra_extractor("lat"),
+                    calc_metric="ScalarStddev",
+                ),
+                "lat_cv": MetricFunction(
+                    extractor=_extra_extractor("lat"),
+                    calc_metric="ScalarCV",
+                ),
+            }
+        )
+        outcome = evaluate_general_metrics(
+            result=_make_runs(gt_extras, sim_extras),
+            spec=EvaluatorSpec(metric_ids=["lat_std", "lat_cv"], weights=[0.5, 0.5]),
+            methods=methods,
+            extra_data_root_dir=".",
+        )
+        assert outcome.is_ok and outcome.report is not None
+        m_lat = outcome.report.metrics["lat_std"]
+        assert [r.ground_truth_index for r in m_lat.comparison_runs] == [0, 1, 2]
+        assert m_lat.ground_truth_scalar_mean is not None
+        assert m_lat.simulated_scalar_mean is not None
+        assert math.isclose(m_lat.ground_truth_scalar_mean, 160.0 / 3.0)
+        assert math.isclose(m_lat.simulated_scalar_mean, 164.0 / 3.0)
+        assert m_lat.comparison_statistics.count == 3
+        assert math.isclose(m_lat.comparison_statistics.mean.value, 4.0 / 3.0)
+        assert m_lat.comparison_statistics.mean.unit == "ms"
+
+    def test_mixed_metric_tags_in_spec_returns_error(self) -> None:
+        gt_extras: list[dict[str, object]] = [
+            {
+                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
+                "lat": ComparableFeature.float_feature(10.0, unit="ms"),
+            },
+            {
+                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
+                "lat": ComparableFeature.float_feature(12.0, unit="ms"),
+            },
+        ]
+        sim_extras = gt_extras
         methods = EvaluatorMethods(
             {
                 "set_dist": MetricFunction(
@@ -132,67 +234,22 @@ class TestEvaluateGeneralMetrics:
                 ),
             }
         )
-        spec = EvaluatorSpec(metric_ids=["set_dist", "lat_std"], weights=[0.25, 0.75])
         outcome = evaluate_general_metrics(
             result=_make_runs(gt_extras, sim_extras),
-            spec=spec,
+            spec=EvaluatorSpec(metric_ids=["set_dist", "lat_std"], weights=[0.5, 0.5]),
             methods=methods,
             extra_data_root_dir=".",
         )
-
-        assert outcome.is_ok and outcome.report is not None
-        report = outcome.report
-        assert list(report.metrics.keys()) == ["set_dist", "lat_std"]
-
-        m_set = report.metrics["set_dist"]
-        m_lat = report.metrics["lat_std"]
-
-        # Verify different metrics chose different GT indices on every run
-        assert [r.ground_truth_index for r in m_set.comparison_runs] == [1, 2, 0]
-        assert [r.ground_truth_index for r in m_lat.comparison_runs] == [0, 1, 2]
-
-        # Verify tie-break on sim_2 for set_dist: candidates[0] == candidates[1] == 2/3 -> picked 0
-        assert math.isclose(m_set.comparison_runs[2].candidates[0].value, 2.0 / 3.0)
-        assert math.isclose(m_set.comparison_runs[2].candidates[1].value, 2.0 / 3.0)
-        assert m_set.comparison_runs[2].ground_truth_index == 0
-
-        # Verify scalar means populated ONLY for scalar metric
-        assert m_set.ground_truth_scalar_mean is None
-        assert m_set.simulated_scalar_mean is None
-        assert m_lat.ground_truth_scalar_mean is not None
-        assert m_lat.simulated_scalar_mean is not None
-        assert math.isclose(m_lat.ground_truth_scalar_mean, 160.0 / 3.0)
-        assert math.isclose(m_lat.simulated_scalar_mean, 164.0 / 3.0)
-
-        # Verify N-run comparison_statistics
-        assert m_lat.comparison_statistics.count == 3
-        assert math.isclose(m_lat.comparison_statistics.mean.value, 4.0 / 3.0)
-        assert m_lat.comparison_statistics.mean.unit == "ms"
-        expected_lat_std = math.sqrt(((1 - 4 / 3) ** 2 + (1 - 4 / 3) ** 2 + (2 - 4 / 3) ** 2) / 3)
-        assert math.isclose(m_lat.comparison_statistics.stddev, expected_lat_std)
-
-        # Verify cross-metric Dot total scores carried identically by both MetricEvaluations
-        expected_totals = [
-            0.25 * 0.0 + 0.75 * 1.0,
-            0.25 * 0.0 + 0.75 * 1.0,
-            0.25 * (2.0 / 3.0) + 0.75 * 2.0,
-        ]
-        assert m_set.comparison_total_scores == m_lat.comparison_total_scores
-        assert m_set.ground_truth_total_score == m_lat.ground_truth_total_score
-        assert m_set.simulated_total_score == m_lat.simulated_total_score
-        for got, exp in zip(m_set.comparison_total_scores.values, expected_totals, strict=True):
-            assert math.isclose(got, exp, abs_tol=1e-12)
-        exp_t_mean = sum(expected_totals) / 3.0
-        exp_t_std = math.sqrt(sum((x - exp_t_mean) ** 2 for x in expected_totals) / 3.0)
-        assert math.isclose(m_set.comparison_total_scores.mean, exp_t_mean, abs_tol=1e-12)
-        assert math.isclose(m_set.comparison_total_scores.stddev, exp_t_std, abs_tol=1e-12)
+        assert not outcome.is_ok
+        assert outcome.report is None
+        assert outcome.error is not None and "same tag" in outcome.error
 
     @pytest.mark.parametrize(
         ("tag", "expected_best_gt_idx", "expected_best_val"),
         [
             ("distance", 1, 0.2),
             ("smaller_is_better", 1, 0.2),
-            ("simularity", 0, 0.8),
+            ("similarity", 0, 0.8),
             ("bigger_is_better", 0, 0.8),
         ],
     )
@@ -378,7 +435,7 @@ class TestEvaluateGeneralMetrics:
             nonlocal call_count
             call_count += 1
             if call_count == 3:
-                return MetricValue.simularity(0.5)
+                return MetricValue.similarity(0.5)
             return MetricValue.distance(0.1)
 
         gt_extras = [{"v": ComparableFeature.int_feature(1)} for _ in range(2)]

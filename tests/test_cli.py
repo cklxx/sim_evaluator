@@ -66,24 +66,24 @@ def test_cli_returns_nonzero_and_error_json_on_missing_file(
                         {
                             "callwatch": {"relative_file_path": "missing_0.json"},
                             "nsys": {"relative_file_path": "gt_0.nsys.json"},
-                            "code_diff": "",
+                            "no_code_diff": None,
                         },
                         {
                             "callwatch": {"relative_file_path": "missing_1.json"},
                             "nsys": {"relative_file_path": "gt_1.nsys.json"},
-                            "code_diff": "",
+                            "no_code_diff": None,
                         },
                     ],
                     "simulated": [
                         {
                             "callwatch": {"relative_file_path": "sim_0.json"},
                             "nsys": {"relative_file_path": "sim_0.nsys.json"},
-                            "code_diff": "",
+                            "no_code_diff": None,
                         },
                         {
                             "callwatch": {"relative_file_path": "sim_1.json"},
                             "nsys": {"relative_file_path": "sim_1.nsys.json"},
-                            "code_diff": "",
+                            "no_code_diff": None,
                         },
                     ],
                 },

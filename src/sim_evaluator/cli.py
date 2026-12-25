@@ -14,7 +14,6 @@ from .evaluator import evaluate_general_metrics
 from .perfetto import export_perfetto_comparison
 from .registry import default_evaluator_methods
 from .reporting import (
-    DEFAULT_METRIC_IDS,
     discover_request_from_dir,
     format_report_markdown,
     write_request_json,
@@ -92,10 +91,12 @@ def run_from_json(
 def run_from_dir(
     data_dir: str | Path,
     *,
-    metric_ids: tuple[str, ...] = DEFAULT_METRIC_IDS,
+    metric_ids: tuple[str, ...] | None = None,
     weights: tuple[float, ...] | None = None,
     nsys_mode: NsysParseMode | None = None,
     nsys_thread: str | None = None,
+    repomix_line_count: int = 0,
+    include_code_diff: bool = True,
     save_request_path: str | Path | None = None,
     rp_expr_adapter: RpExprAdapter | None = None,
 ) -> EvaluationOutcome:
@@ -107,6 +108,8 @@ def run_from_dir(
             weights=weights,
             nsys_mode=nsys_mode,
             nsys_thread_name=nsys_thread,
+            repomix_line_count=repomix_line_count,
+            include_code_diff=include_code_diff,
         )
         if save_request_path is not None:
             write_request_json(
@@ -218,6 +221,17 @@ def _build_from_dir_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to persist the auto-generated request JSON.",
     )
+    parser.add_argument(
+        "--repomix-lines",
+        type=int,
+        default=0,
+        help="Fallback repomix source line count when no *_repomix.* files are present.",
+    )
+    parser.add_argument(
+        "--no-code-diff",
+        action="store_true",
+        help="Omit executed_code_line_difference and emit no_code_diff on runs.",
+    )
     _add_output_format_args(parser)
     return parser
 
@@ -294,6 +308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.data_dir,
             nsys_mode=cast(NsysParseMode | None, args.nsys_mode),
             nsys_thread=args.nsys_thread,
+            repomix_line_count=args.repomix_lines,
+            include_code_diff=not args.no_code_diff,
             save_request_path=args.save_request,
         )
         return _emit_outcome(

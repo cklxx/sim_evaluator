@@ -13,10 +13,12 @@ from .types import (
     AIInfraSimResult,
     CallwatchData,
     EvaluatorSpec,
+    ExecutedCodeDiffData,
     MetricFunction,
     MetricId,
     NsysData,
     ValidationResult,
+    is_strict_int,
     is_strict_number,
 )
 
@@ -104,10 +106,25 @@ def validate_evaluation_inputs(
                 return ValidationResult.err(
                     f"{loc}.nsys must be NsysData, got {type(run.nsys).__name__}"
                 )
-            if not isinstance(run.code_diff, str):
-                return ValidationResult.err(
-                    f"{loc}.code_diff must be str, got {type(run.code_diff).__name__}"
-                )
+            if run.code_diff is not None:
+                if not isinstance(run.code_diff, ExecutedCodeDiffData):
+                    return ValidationResult.err(
+                        f"{loc}.code_diff must be ExecutedCodeDiffData or None, "
+                        f"got {type(run.code_diff).__name__}"
+                    )
+                if not isinstance(run.code_diff.code_diff, str):
+                    return ValidationResult.err(
+                        f"{loc}.code_diff.code_diff must be str, "
+                        f"got {type(run.code_diff.code_diff).__name__}"
+                    )
+                if (
+                    not is_strict_int(run.code_diff.repomix_line_count)
+                    or run.code_diff.repomix_line_count < 0
+                ):
+                    return ValidationResult.err(
+                        f"{loc}.code_diff.repomix_line_count must be a non-negative int, "
+                        f"got {run.code_diff.repomix_line_count!r}"
+                    )
 
             try:
                 cw_norm = normalize_relative_path(

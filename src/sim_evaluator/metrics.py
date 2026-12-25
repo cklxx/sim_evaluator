@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 
 from .rp_expr_adapter import LixinqiRpExprAdapter, RpExprAdapter
 from .types import (
+    VALID_METRIC_VALUE_TAGS,
     ComparableFeature,
     DotResult,
     ElementT,
@@ -216,7 +217,7 @@ def summarize_metric_values(values: Sequence[MetricValue]) -> MetricStatistics:
         nums.append(item.value)
 
     mean_raw = math.fsum(nums) / n
-    if tag in ("distance", "simularity"):
+    if tag in ("distance", "similarity"):
         if mean_raw < 0.0 and mean_raw > -1e-12:
             mean_raw = 0.0
         elif mean_raw > 1.0 and mean_raw < 1.0 + 1e-12:
@@ -233,29 +234,53 @@ def summarize_metric_values(values: Sequence[MetricValue]) -> MetricStatistics:
     )
 
 
-def dot(values: Sequence[float], weights: Sequence[float]) -> DotResult:
-    """Normalize non-negative finite weights by their sum (> 0) and compute numeric dot product.
+def dot(values: Sequence[MetricValue], weights: Sequence[float]) -> DotResult:
+    """Validate homogeneous `MetricValue` tags/ranges, normalize weights, and compute dot product.
 
-    Does not rescale `values` or alter metric direction semantics.
+    All items in `values` must be `MetricValue` instances sharing the exact same sum-type tag
+    (`distance`, `similarity`, `bigger_is_better`, or `smaller_is_better`). Mixed tags or bare
+    scalars are rejected; metric scale, unit, and direction are never implicitly converted.
     """
     if len(values) == 0:
-        raise ValueError("Dot requires a non-empty values sequence")
+        raise ValueError("Dot requires a non-empty MetricValue sequence")
     if len(values) != len(weights):
         raise ValueError(
             f"Dot requires values and weights of equal length, "
             f"got {len(values)} and {len(weights)}"
         )
 
+    expected_tag: str | None = None
     clean_values: list[float] = []
-    for idx, val in enumerate(values):
-        if not is_strict_number(val):
+    for idx, item in enumerate(values):
+        if not isinstance(item, MetricValue):
             raise TypeError(
-                f"Dot values[{idx}] must be a finite number, got {type(val).__name__}"
+                f"Dot values[{idx}] must be MetricValue (wrap bare scalars explicitly), "
+                f"got {type(item).__name__}"
             )
-        fval = float(val)
+        if item.tag not in VALID_METRIC_VALUE_TAGS:
+            raise ValueError(f"Dot values[{idx}] has unsupported tag {item.tag!r}")
+        if expected_tag is None:
+            expected_tag = item.tag
+        elif item.tag != expected_tag:
+            raise ValueError(
+                f"Dot requires all MetricValue items to share the same tag: "
+                f"expected {expected_tag!r}, got {item.tag!r} at index {idx}"
+            )
+        fval = float(item.value)
         if not math.isfinite(fval):
-            raise ValueError(f"Dot values[{idx}] must be finite, got {val!r}")
+            raise ValueError(f"Dot values[{idx}] must be finite, got {item.value!r}")
+        if expected_tag in ("distance", "similarity"):
+            if fval < 0.0 or fval > 1.0:
+                raise ValueError(
+                    f"Dot values[{idx}] ({expected_tag!r}) must be within [0, 1], got {fval!r}"
+                )
+        elif fval < 0.0:
+            raise ValueError(
+                f"Dot values[{idx}] ({expected_tag!r}) must be >= 0, got {fval!r}"
+            )
         clean_values.append(fval)
+
+    assert expected_tag is not None
 
     clean_weights: list[float] = []
     for idx, weight in enumerate(weights):
@@ -281,6 +306,20 @@ def dot(values: Sequence[float], weights: Sequence[float]) -> DotResult:
     )
     if not math.isfinite(result):
         raise ValueError(f"Dot produced non-finite result: {result!r}")
+    if expected_tag in ("distance", "similarity"):
+        if result < 0.0 and result > -1e-12:
+            result = 0.0
+        elif result > 1.0 and result < 1.0 + 1e-12:
+            result = 1.0
+        if result < 0.0 or result > 1.0:
+            raise ValueError(
+                f"Dot ({expected_tag!r}) produced out-of-range result: {result!r}"
+            )
+    elif result < 0.0:
+        if result > -1e-12:
+            result = 0.0
+        else:
+            raise ValueError(f"Dot ({expected_tag!r}) produced negative result: {result!r}")
     return result
 
 

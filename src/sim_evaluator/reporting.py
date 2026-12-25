@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .adapters.code_diff import count_repomix_source_lines
 from .adapters.nsys import NsysParseMode
 from .types import (
     AIInfraExecResult,
@@ -15,7 +16,9 @@ from .types import (
     EvaluationOutcome,
     EvaluationReport,
     EvaluatorSpec,
+    ExecutedCodeDiffData,
     NsysData,
+    OptExecutedCodeDiffMixin,
 )
 
 DEFAULT_METRIC_IDS: tuple[str, ...] = (
@@ -25,9 +28,24 @@ DEFAULT_METRIC_IDS: tuple[str, ...] = (
     "executed_code_line_difference",
 )
 
+NO_CODE_DIFF_METRIC_IDS: tuple[str, ...] = (
+    "callwatch_stack_distance",
+    "callwatch_call_order_distance",
+    "nsys_structure_distance",
+)
+
 _RUN_INDEX_PATTERNS = (
     re.compile(r"^(?P<prefix>gt|ground_truth|real|ref)[_-]?(?P<idx>\d+)", re.IGNORECASE),
     re.compile(r"^(?P<prefix>sim|simulated|zero_gpu|zerogpu)[_-]?(?P<idx>\d+)", re.IGNORECASE),
+)
+
+_REPOMIX_SUFFIXES: tuple[str, ...] = (
+    "_repomix.txt",
+    "_repomix.md",
+    "_repomix.xml",
+    ".repomix.txt",
+    ".repomix.md",
+    ".repomix.xml",
 )
 
 
@@ -35,8 +53,8 @@ def _discover_group_files(
     root: Path,
     *,
     is_sim: bool,
-) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
-    """Auto-discover callwatch, nsys, and optional code_diff files indexed by run integer."""
+) -> tuple[dict[int, str], dict[int, str], dict[int, str], dict[int, str]]:
+    """Auto-discover callwatch, nsys, optional code_diff, and optional repomix files by index."""
     prefixes = (
         ("sim", "simulated", "zero_gpu", "zerogpu")
         if is_sim
@@ -45,6 +63,7 @@ def _discover_group_files(
     cw_files: dict[int, str] = {}
     nsys_files: dict[int, str] = {}
     diff_files: dict[int, str] = {}
+    repomix_files: dict[int, str] = {}
 
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -67,14 +86,15 @@ def _discover_group_files(
         elif lower.endswith(
             (".nsys-rep", ".sqlite", ".db", "_nsys.json", ".nsys.json", ".jsonl", ".jsonl.gz")
         ):
-            # Prefer .sqlite over .nsys-rep over .json/.jsonl if multiple exist for same index
             prev = nsys_files.get(matched_idx)
             if prev is None or _nsys_priority(lower) < _nsys_priority(prev.lower()):
                 nsys_files[matched_idx] = rel
         elif lower.endswith((".diff", ".patch")):
             diff_files.setdefault(matched_idx, rel)
+        elif lower.endswith(_REPOMIX_SUFFIXES):
+            repomix_files.setdefault(matched_idx, rel)
 
-    return cw_files, nsys_files, diff_files
+    return cw_files, nsys_files, diff_files, repomix_files
 
 
 def _nsys_priority(lower_name: str) -> int:
@@ -90,11 +110,13 @@ def _nsys_priority(lower_name: str) -> int:
 def discover_request_from_dir(
     data_dir: str | Path,
     *,
-    metric_ids: tuple[str, ...] = DEFAULT_METRIC_IDS,
+    metric_ids: tuple[str, ...] | None = None,
     weights: tuple[float, ...] | None = None,
     nsys_mode: NsysParseMode | None = None,
     nsys_thread_name: str | None = None,
     code_diff_text: str = "",
+    repomix_line_count: int = 0,
+    include_code_diff: bool = True,
 ) -> tuple[AIInfraSimResult, EvaluatorSpec, str, str | None, NsysParseMode]:
     """Build an evaluation request automatically from a directory of `gt_i` and `sim_i` traces.
 
@@ -103,13 +125,15 @@ def discover_request_from_dir(
       - Callwatch: ``gt_0_cw.json`` or ``gt_0_callwatch.json``
       - NSYS: ``gt_0.sqlite``, ``gt_0.nsys-rep``, ``gt_0_nsys.json``, or ``gt_0.jsonl(.gz)``
       - Optional code diff: ``sim_0.diff`` / ``sim_0.patch`` (defaults to ``code_diff_text``)
+      - Optional repomix bundle: ``gt_0_repomix.txt`` / ``.md`` / ``.xml``
+        (defaults to ``repomix_line_count``)
     """
     root = Path(data_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Data directory not found: {root}")
 
-    gt_cw, gt_nsys, gt_diff = _discover_group_files(root, is_sim=False)
-    sim_cw, sim_nsys, sim_diff = _discover_group_files(root, is_sim=True)
+    gt_cw, gt_nsys, gt_diff, gt_repomix = _discover_group_files(root, is_sim=False)
+    sim_cw, sim_nsys, sim_diff, sim_repomix = _discover_group_files(root, is_sim=True)
 
     gt_indices = sorted(set(gt_cw) & set(gt_nsys))
     sim_indices = sorted(set(sim_cw) & set(sim_nsys))
@@ -123,17 +147,39 @@ def discover_request_from_dir(
     gt_indices = gt_indices[:n]
     sim_indices = sim_indices[:n]
 
-    def _read_diff(diff_map: dict[int, str], idx: int) -> str:
-        rel = diff_map.get(idx)
-        if rel is None:
-            return code_diff_text
-        return (root / rel).read_text(encoding="utf-8")
+    resolved_metrics = (
+        metric_ids
+        if metric_ids is not None
+        else (DEFAULT_METRIC_IDS if include_code_diff else NO_CODE_DIFF_METRIC_IDS)
+    )
+    use_code_diff = include_code_diff or ("executed_code_line_difference" in resolved_metrics)
+
+    def _build_code_diff(
+        diff_map: dict[int, str],
+        repomix_map: dict[int, str],
+        idx: int,
+    ) -> OptExecutedCodeDiffMixin:
+        if not use_code_diff:
+            return None
+        diff_rel = diff_map.get(idx)
+        diff_str = (
+            (root / diff_rel).read_text(encoding="utf-8")
+            if diff_rel is not None
+            else code_diff_text
+        )
+        repomix_rel = repomix_map.get(idx)
+        lines_cnt = (
+            count_repomix_source_lines((root / repomix_rel).read_text(encoding="utf-8"))
+            if repomix_rel is not None
+            else repomix_line_count
+        )
+        return ExecutedCodeDiffData(code_diff=diff_str, repomix_line_count=lines_cnt)
 
     gt_runs = tuple(
         AIInfraExecResult(
             callwatch=CallwatchData(relative_file_path=gt_cw[i]),
             nsys=NsysData(relative_file_path=gt_nsys[i]),
-            code_diff=_read_diff(gt_diff, i),
+            code_diff=_build_code_diff(gt_diff, gt_repomix, i),
         )
         for i in gt_indices
     )
@@ -141,17 +187,18 @@ def discover_request_from_dir(
         AIInfraExecResult(
             callwatch=CallwatchData(relative_file_path=sim_cw[i]),
             nsys=NsysData(relative_file_path=sim_nsys[i]),
-            code_diff=_read_diff(sim_diff, i),
+            code_diff=_build_code_diff(sim_diff, sim_repomix, i),
         )
         for i in sim_indices
     )
 
     resolved_weights = (
-        weights if weights is not None else tuple(1.0 / len(metric_ids) for _ in metric_ids)
+        weights
+        if weights is not None
+        else tuple(1.0 / len(resolved_metrics) for _ in resolved_metrics)
     )
-    spec = EvaluatorSpec(metric_ids=metric_ids, weights=resolved_weights)
+    spec = EvaluatorSpec(metric_ids=resolved_metrics, weights=resolved_weights)
 
-    # Auto-select canonical_cuda mode when binary nsys captures (.sqlite/.nsys-rep/.jsonl) are used
     resolved_mode: NsysParseMode
     if nsys_mode is not None:
         resolved_mode = nsys_mode

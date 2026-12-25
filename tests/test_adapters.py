@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 
@@ -15,13 +16,18 @@ from sim_evaluator import (
     ComparableFeature,
     CompareCase,
     EvaluatorSpec,
+    ExecutedCodeDiffData,
     MetricFunction,
     MetricValue,
     NsysData,
+    compute_code_diff_distance,
+    count_code_diff_added_deleted_lines,
+    count_repomix_source_lines,
     default_evaluator_methods,
     evaluate_general_metrics,
     extract_executed_code_diff_line_count_feature,
     load_nsys_timelines,
+    make_executed_code_diff_metric,
     make_nsys_structure_extractor,
     parse_callwatch_report,
     parse_code_diff_changed_lines,
@@ -223,7 +229,7 @@ class TestNsysAdapter:
                 encoding="utf-8",
             )
         runs = [
-            AIInfraExecResult(CallwatchData(f"cw_{i}.json"), NsysData(f"gt_{i}.json"), "")
+            AIInfraExecResult(CallwatchData(f"cw_{i}.json"), NsysData(f"gt_{i}.json"), None)
             for i in range(2)
         ]
         ext_main = make_nsys_structure_extractor(thread_name="main")
@@ -236,6 +242,7 @@ class TestCodeDiffAndRegistryExtensibility:
     def test_parse_unified_diff_ignores_headers_and_context(self) -> None:
         diff = (
             "diff --git a/foo.py b/foo.py\n"
+            "index 1111111..2222222 100644\n"
             "--- a/foo.py\n"
             "+++ b/foo.py\n"
             "@@ -1,3 +1,4 @@\n"
@@ -243,11 +250,195 @@ class TestCodeDiffAndRegistryExtensibility:
             "-old_line()\n"
             "+new_line()\n"
             "+new_line()\n"
+            "\\ No newline at end of file\n"
         )
         counts = parse_code_diff_changed_lines(diff)
         assert counts == {"-old_line()": 1, "+new_line()": 2}
+        assert count_code_diff_added_deleted_lines(diff) == (2, 1)
         assert parse_code_diff_changed_lines("") == {}
         assert parse_code_diff_changed_lines("   \n\t\n") == {}
+
+    def test_count_repomix_source_lines_ignores_packaging_wrappers(self) -> None:
+        xml_doc = (
+            "<file_summary>Ignored summary</file_summary>\n"
+            "<directory_structure>\nfoo.py\n</directory_structure>\n"
+            "<files>\n"
+            '<file path="foo.py">\n'
+            "def f():\n"
+            "    return 1\n"
+            "</file>\n"
+            '<file path="bar.py">\n'
+            "x = 2\n"
+            "</file>\n"
+            "</files>\n"
+        )
+        assert count_repomix_source_lines(xml_doc) == 3
+
+        txt_doc = (
+            "This file is a merged representation.\n"
+            "================\n"
+            "File Summary\n"
+            "================\n"
+            "wrapper line\n"
+            "================\n"
+            "File: a.py\n"
+            "================\n"
+            "line1\n"
+            "line2\n"
+            "================\n"
+            "File: b.py\n"
+            "================\n"
+            "line3\n"
+        )
+        assert count_repomix_source_lines(txt_doc) == 3
+
+        md_doc = (
+            "# File Summary\nignored\n"
+            "## File: a.py\n"
+            "```python\n"
+            "a = 1\n"
+            "b = 2\n"
+            "```\n"
+        )
+        assert count_repomix_source_lines(md_doc) == 2
+
+    def test_compute_code_diff_distance_formula_and_error_bounds(self) -> None:
+        # Both empty and unchanged -> distance 0
+        assert compute_code_diff_distance("", 0, 0) == MetricValue.distance(0.0)
+        # Normal ratio: A=2, D=1, L_gt=10, L_sim=11 -> 3 / 21
+        res = compute_code_diff_distance("-a\n+b\n+c\n", 10, 11)
+        assert res.tag == "distance"
+        assert math.isclose(res.value, 3.0 / 21.0, abs_tol=1e-12)
+        # Full rewrite: A=5, D=5, L_gt=5, L_sim=5 -> 10 / 10 = 1.0
+        full_diff = "-1\n-2\n-3\n-4\n-5\n+a\n+b\n+c\n+d\n+e\n"
+        assert compute_code_diff_distance(full_diff, 5, 5) == MetricValue.distance(1.0)
+        # Full deletion: L_gt=3, L_sim=0, D=3 -> 3 / 3 = 1.0
+        assert compute_code_diff_distance("-1\n-2\n-3\n", 3, 0) == MetricValue.distance(1.0)
+
+        # Zero denominator with non-zero changes -> error (no clamping)
+        with pytest.raises(ValueError, match="repomix line sum is 0"):
+            compute_code_diff_distance("+x\n", 0, 0)
+        # Changed lines exceed denominator -> error (no clamping)
+        with pytest.raises(ValueError, match="exceed repomix line sum"):
+            compute_code_diff_distance("+a\n+b\n+c\n", 1, 1)
+
+    def test_executed_code_line_difference_multirun_and_same_patch_intragroup_zero(self) -> None:
+        patch = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n x = 1\n+y = 2\n+z = 3\n"
+        gt = [
+            AIInfraExecResult(
+                CallwatchData(f"gt_{i}.json"),
+                NsysData(f"gt_{i}.nsys.json"),
+                ExecutedCodeDiffData("", 100),
+            )
+            for i in range(3)
+        ]
+        # sim_0 and sim_1 apply the EXACT same 2-line patch; sim_2 has 0 changes
+        sim = [
+            AIInfraExecResult(
+                CallwatchData("sim_0.json"),
+                NsysData("sim_0.nsys.json"),
+                ExecutedCodeDiffData(patch, 102),
+            ),
+            AIInfraExecResult(
+                CallwatchData("sim_1.json"),
+                NsysData("sim_1.nsys.json"),
+                ExecutedCodeDiffData(patch, 102),
+            ),
+            AIInfraExecResult(
+                CallwatchData("sim_2.json"),
+                NsysData("sim_2.nsys.json"),
+                ExecutedCodeDiffData("", 100),
+            ),
+        ]
+        outcome = evaluate_general_metrics(
+            result=AIInfraSimResult(gt, sim),
+            spec=EvaluatorSpec(["executed_code_line_difference"], [1.0]),
+            methods=default_evaluator_methods(),
+            extra_data_root_dir=".",
+        )
+        assert outcome.is_ok and outcome.report is not None
+        me = outcome.report.metrics["executed_code_line_difference"]
+        assert me.ground_truth_value == MetricValue.distance(0.0)
+        # Unordered pairs in sim: (0,1)=0.0, (0,2)=2/202, (1,2)=2/202 -> mean = (4/202)/3
+        expected_sim_intra = (0.0 + 2.0 / 202.0 + 2.0 / 202.0) / 3.0
+        assert math.isclose(me.simulated_value.value, expected_sim_intra, abs_tol=1e-12)
+        assert math.isclose(me.comparison_runs[0].best_value.value, 2.0 / 202.0, abs_tol=1e-12)
+        assert math.isclose(me.comparison_runs[1].best_value.value, 2.0 / 202.0, abs_tol=1e-12)
+        assert me.comparison_runs[2].best_value.value == 0.0
+
+    def test_executed_code_diff_rejects_no_code_diff_and_ambiguous_distinct_diffs(self) -> None:
+        # Missing ExecutedCodeDiffData ($no_code_diff) fails when metric is evaluated
+        gt_none = [
+            AIInfraExecResult(CallwatchData(f"gt_{i}.json"), NsysData(f"gt_{i}.nsys.json"), None)
+            for i in range(2)
+        ]
+        sim_none = [
+            AIInfraExecResult(CallwatchData(f"sim_{i}.json"), NsysData(f"sim_{i}.nsys.json"), None)
+            for i in range(2)
+        ]
+        outcome = evaluate_general_metrics(
+            result=AIInfraSimResult(gt_none, sim_none),
+            spec=EvaluatorSpec(["executed_code_line_difference"], [1.0]),
+            methods=default_evaluator_methods(),
+            extra_data_root_dir=".",
+        )
+        assert not outcome.is_ok
+        assert outcome.error is not None and "no_code_diff" in outcome.error
+
+        # Two distinct non-empty diffs without pair_diff_resolver must NOT fake one as pair diff
+        gt = [
+            AIInfraExecResult(
+                CallwatchData(f"gt_{i}.json"),
+                NsysData(f"gt_{i}.nsys.json"),
+                ExecutedCodeDiffData("", 10),
+            )
+            for i in range(2)
+        ]
+        sim = [
+            AIInfraExecResult(
+                CallwatchData("sim_0.json"),
+                NsysData("sim_0.nsys.json"),
+                ExecutedCodeDiffData("+a = 1\n", 11),
+                extra={"id": "s0"},
+            ),
+            AIInfraExecResult(
+                CallwatchData("sim_1.json"),
+                NsysData("sim_1.nsys.json"),
+                ExecutedCodeDiffData("+b = 2\n+c = 3\n", 12),
+                extra={"id": "s1"},
+            ),
+        ]
+        out_ambig = evaluate_general_metrics(
+            result=AIInfraSimResult(gt, sim),
+            spec=EvaluatorSpec(["executed_code_line_difference"], [1.0]),
+            methods=default_evaluator_methods(),
+            extra_data_root_dir=".",
+        )
+        assert not out_ambig.is_ok
+        assert out_ambig.error is not None and "pair_diff_resolver" in out_ambig.error
+
+        # Providing explicit pair_diff_resolver evaluates exact pairwise diffs cleanly
+        def resolver(a: AIInfraExecResult, b: AIInfraExecResult) -> str:
+            if a.extra.get("id") == "s0" and b.extra.get("id") == "s1":
+                return "-a = 1\n+b = 2\n+c = 3\n"
+            assert a.code_diff is not None and b.code_diff is not None
+            return b.code_diff.code_diff or a.code_diff.code_diff
+
+        methods = default_evaluator_methods(code_diff_pair_resolver=resolver)
+        out_exact = evaluate_general_metrics(
+            result=AIInfraSimResult(gt, sim),
+            spec=EvaluatorSpec(["executed_code_line_difference"], [1.0]),
+            methods=methods,
+            extra_data_root_dir=".",
+        )
+        assert out_exact.is_ok and out_exact.report is not None
+        me = out_exact.report.metrics["executed_code_line_difference"]
+        # sim_0 vs sim_1 exact diff has 1 del + 2 add = 3 over (11 + 12) = 23
+        assert math.isclose(me.simulated_value.value, 3.0 / 23.0, abs_tol=1e-12)
+        assert math.isclose(me.comparison_runs[0].best_value.value, 1.0 / 21.0, abs_tol=1e-12)
+        assert math.isclose(me.comparison_runs[1].best_value.value, 2.0 / 22.0, abs_tol=1e-12)
+        # Also test direct make_executed_code_diff_metric constructor
+        assert make_executed_code_diff_metric(pair_diff_resolver=resolver).extractor is not None
 
     def test_registry_allows_registering_extra_general_metric(self) -> None:
         methods = default_evaluator_methods()
@@ -261,19 +452,27 @@ class TestCodeDiffAndRegistryExtensibility:
         assert "code_diff_line_count_stddev" in methods
 
         gt = [
-            AIInfraExecResult(CallwatchData("gt_0.json"), NsysData("gt_0.nsys.json"), ""),
-            AIInfraExecResult(CallwatchData("gt_1.json"), NsysData("gt_1.nsys.json"), ""),
+            AIInfraExecResult(
+                CallwatchData("gt_0.json"),
+                NsysData("gt_0.nsys.json"),
+                ExecutedCodeDiffData("", 20),
+            ),
+            AIInfraExecResult(
+                CallwatchData("gt_1.json"),
+                NsysData("gt_1.nsys.json"),
+                ExecutedCodeDiffData("", 20),
+            ),
         ]
         sim = [
             AIInfraExecResult(
                 CallwatchData("sim_0.json"),
                 NsysData("sim_0.nsys.json"),
-                "+a = 1\n+b = 2\n",
+                ExecutedCodeDiffData("+a = 1\n+b = 2\n", 22),
             ),
             AIInfraExecResult(
                 CallwatchData("sim_1.json"),
                 NsysData("sim_1.nsys.json"),
-                "+a = 1\n+b = 2\n+c = 3\n+d = 4\n",
+                ExecutedCodeDiffData("+a = 1\n+b = 2\n+c = 3\n+d = 4\n", 24),
             ),
         ]
         outcome = evaluate_general_metrics(

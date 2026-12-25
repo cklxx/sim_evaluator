@@ -15,24 +15,27 @@
       {
         "callwatch": {"relative_file_path": "gt_0_callwatch.json"},
         "nsys": {"relative_file_path": "gt_0_nsys.json"},
-        "code_diff": ""
+        "code_diff": {"code_diff": "", "repomix_line_count": 20}
       },
       {
         "callwatch": {"relative_file_path": "gt_1_callwatch.json"},
         "nsys": {"relative_file_path": "gt_1_nsys.json"},
-        "code_diff": ""
+        "code_diff": {"code_diff": "", "repomix_line_count": 20}
       }
     ],
     "simulated": [
       {
         "callwatch": {"relative_file_path": "sim_0_callwatch.json"},
         "nsys": {"relative_file_path": "sim_0_nsys.json"},
-        "code_diff": ""
+        "code_diff": {"code_diff": "", "repomix_line_count": 20}
       },
       {
         "callwatch": {"relative_file_path": "sim_1_callwatch.json"},
         "nsys": {"relative_file_path": "sim_1_nsys.json"},
-        "code_diff": "--- a/runner.py\n+++ b/runner.py\n@@ -1,2 +1,3 @@\n def step():\n+    use_mock = True\n     return 0\n"
+        "code_diff": {
+          "code_diff": "--- a/runner.py\n+++ b/runner.py\n@@ -1,2 +1,3 @@\n def step():\n+    use_mock = True\n     return 0\n",
+          "repomix_line_count": 21
+        }
       }
     ]
   }

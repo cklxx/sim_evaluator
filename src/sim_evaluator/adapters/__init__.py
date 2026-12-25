@@ -9,8 +9,14 @@ from .callwatch import (
     resolve_extra_data_path,
 )
 from .code_diff import (
+    PairDiffResolver,
+    calc_executed_code_line_difference,
+    compute_code_diff_distance,
+    count_code_diff_added_deleted_lines,
+    count_repomix_source_lines,
     extract_executed_code_diff_feature,
     extract_executed_code_diff_line_count_feature,
+    make_executed_code_diff_metric,
     parse_code_diff_changed_lines,
 )
 from .nsys import (
@@ -34,9 +40,14 @@ __all__ = [
     "DEFAULT_STACK_SEPARATOR",
     "NsysParseMode",
     "NsysThreadTimelines",
+    "PairDiffResolver",
     "ParsedCallwatchReport",
     "VALID_NSYS_PARSE_MODES",
+    "calc_executed_code_line_difference",
     "canonicalize_cuda_api_name",
+    "compute_code_diff_distance",
+    "count_code_diff_added_deleted_lines",
+    "count_repomix_source_lines",
     "export_nsys_rep_to_sqlite",
     "extract_callwatch_call_order_feature",
     "extract_callwatch_stack_feature",
@@ -44,6 +55,7 @@ __all__ = [
     "extract_executed_code_diff_line_count_feature",
     "extract_nsys_structure_feature",
     "load_nsys_timelines",
+    "make_executed_code_diff_metric",
     "make_nsys_structure_extractor",
     "parse_callwatch_report",
     "parse_code_diff_changed_lines",

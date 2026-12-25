@@ -17,12 +17,12 @@ DotResult = float
 
 MetricValueTag = Literal[
     "distance",
-    "simularity",
+    "similarity",
     "bigger_is_better",
     "smaller_is_better",
 ]
 VALID_METRIC_VALUE_TAGS: frozenset[str] = frozenset(
-    {"distance", "simularity", "bigger_is_better", "smaller_is_better"}
+    {"distance", "similarity", "bigger_is_better", "smaller_is_better"}
 )
 
 ComparableFeatureTag = Literal[
@@ -61,11 +61,7 @@ def is_valid_element(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class MetricValue:
-    """Tagged metric value carrying range and optimization direction semantics.
-
-    Note: The tag name ``simularity`` intentionally matches the authoritative
-    Viba specification in ``docs/general-metrics-evaluator.md``.
-    """
+    """Tagged metric value carrying range and optimization direction semantics."""
 
     tag: MetricValueTag
     value: float
@@ -81,7 +77,7 @@ class MetricValue:
         numeric = float(self.value)
         if not math.isfinite(numeric):
             raise ValueError(f"MetricValue.value must be finite, got {self.value!r}")
-        if self.tag in ("distance", "simularity"):
+        if self.tag in ("distance", "similarity"):
             if numeric < 0.0 or numeric > 1.0:
                 raise ValueError(
                     f"MetricValue({self.tag!r}) must be within [0, 1], got {numeric!r}"
@@ -104,8 +100,8 @@ class MetricValue:
         return cls(tag="distance", value=float(value))
 
     @classmethod
-    def simularity(cls, value: float) -> MetricValue:
-        return cls(tag="simularity", value=float(value))
+    def similarity(cls, value: float) -> MetricValue:
+        return cls(tag="similarity", value=float(value))
 
     @classmethod
     def bigger_is_better(cls, value: float, *, unit: str | None = None) -> MetricValue:
@@ -270,20 +266,76 @@ class NsysData:
 
 
 @dataclass(frozen=True)
+class ExecutedCodeDiffData:
+    """Source code diff text paired with its matching repomix source line count."""
+
+    code_diff: str
+    repomix_line_count: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code_diff, str):
+            raise TypeError(
+                f"ExecutedCodeDiffData.code_diff must be str, got {type(self.code_diff).__name__}"
+            )
+        if not is_strict_int(self.repomix_line_count):
+            raise TypeError(
+                "ExecutedCodeDiffData.repomix_line_count must be int (not bool), "
+                f"got {type(self.repomix_line_count).__name__}"
+            )
+        if self.repomix_line_count < 0:
+            raise ValueError(
+                "ExecutedCodeDiffData.repomix_line_count must be non-negative, "
+                f"got {self.repomix_line_count!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code_diff": self.code_diff,
+            "repomix_line_count": self.repomix_line_count,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutedCodeDiffData:
+        if not isinstance(data, Mapping):
+            raise TypeError("ExecutedCodeDiffData must be an object mapping")
+        if "code_diff" not in data or "repomix_line_count" not in data:
+            raise ValueError(
+                "ExecutedCodeDiffData requires both 'code_diff' and 'repomix_line_count'"
+            )
+        return cls(
+            code_diff=data["code_diff"],
+            repomix_line_count=data["repomix_line_count"],
+        )
+
+
+OptExecutedCodeDiffMixin = ExecutedCodeDiffData | None
+
+
+@dataclass(frozen=True)
 class AIInfraExecResult:
-    """Product of execution-data mixins for a single run."""
+    """Product of execution-data mixins for a single run (`OptExecutedCodeDiffMixin`)."""
 
     callwatch: CallwatchData
     nsys: NsysData
-    code_diff: str
+    code_diff: OptExecutedCodeDiffMixin = None
     extra: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.code_diff is not None and not isinstance(self.code_diff, ExecutedCodeDiffData):
+            raise TypeError(
+                "AIInfraExecResult.code_diff must be ExecutedCodeDiffData or None, "
+                f"got {type(self.code_diff).__name__}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "callwatch": self.callwatch.to_dict(),
             "nsys": self.nsys.to_dict(),
-            "code_diff": self.code_diff,
         }
+        if self.code_diff is not None:
+            payload["code_diff"] = self.code_diff.to_dict()
+        else:
+            payload["no_code_diff"] = None
         if self.extra:
             payload["extra"] = dict(self.extra)
         return payload
@@ -292,19 +344,40 @@ class AIInfraExecResult:
     def from_dict(cls, data: Mapping[str, Any]) -> AIInfraExecResult:
         if not isinstance(data, Mapping):
             raise TypeError("AIInfraExecResult must be a mapping")
-        for key in ("callwatch", "nsys", "code_diff"):
+        for key in ("callwatch", "nsys"):
             if key not in data:
                 raise ValueError(f"AIInfraExecResult missing required field {key!r}")
-        code_diff = data["code_diff"]
-        if not isinstance(code_diff, str):
-            raise TypeError("AIInfraExecResult.code_diff must be str")
+
+        has_code_diff = "code_diff" in data and data["code_diff"] is not None
+        has_no_code_diff = "no_code_diff" in data
+        if has_code_diff and has_no_code_diff:
+            raise ValueError(
+                "AIInfraExecResult OptExecutedCodeDiffMixin cannot specify both "
+                "'code_diff' and 'no_code_diff'"
+            )
+        if has_no_code_diff and data["no_code_diff"] is not None:
+            raise ValueError("AIInfraExecResult.no_code_diff must be null (None)")
+
+        parsed_code_diff: OptExecutedCodeDiffMixin
+        if has_code_diff:
+            raw_cd = data["code_diff"]
+            if not isinstance(raw_cd, Mapping):
+                raise TypeError(
+                    "AIInfraExecResult.code_diff must be an ExecutedCodeDiffData object "
+                    "({'code_diff': str, 'repomix_line_count': int}) or null, "
+                    f"got {type(raw_cd).__name__}"
+                )
+            parsed_code_diff = ExecutedCodeDiffData.from_dict(raw_cd)
+        else:
+            parsed_code_diff = None
+
         extra_raw = data.get("extra", {})
         if not isinstance(extra_raw, Mapping):
             raise TypeError("AIInfraExecResult.extra must be a mapping")
         return cls(
             callwatch=CallwatchData.from_dict(data["callwatch"]),
             nsys=NsysData.from_dict(data["nsys"]),
-            code_diff=code_diff,
+            code_diff=parsed_code_diff,
             extra=dict(extra_raw),
         )
 

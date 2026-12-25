@@ -357,17 +357,17 @@ def evaluate_general_metrics(
 
         weights = list(spec.weights)
         gt_total = dot(
-            [intermediates[mid].ground_truth_value.value for mid in spec.metric_ids],
+            [intermediates[mid].ground_truth_value for mid in spec.metric_ids],
             weights,
         )
         sim_total = dot(
-            [intermediates[mid].simulated_value.value for mid in spec.metric_ids],
+            [intermediates[mid].simulated_value for mid in spec.metric_ids],
             weights,
         )
         comparison_total_values = tuple(
             dot(
                 [
-                    intermediates[mid].comparison_runs[sim_idx].best_value.value
+                    intermediates[mid].comparison_runs[sim_idx].best_value
                     for mid in spec.metric_ids
                 ],
                 weights,

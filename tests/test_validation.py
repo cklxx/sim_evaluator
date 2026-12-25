@@ -12,6 +12,7 @@ from sim_evaluator import (
     CompareCase,
     EvaluatorMethods,
     EvaluatorSpec,
+    ExecutedCodeDiffData,
     MetricFunction,
     NsysData,
     default_evaluator_methods,
@@ -23,7 +24,7 @@ def _make_run(prefix: str, idx: int) -> AIInfraExecResult:
     return AIInfraExecResult(
         callwatch=CallwatchData(f"{prefix}_{idx}_cw.json"),
         nsys=NsysData(f"{prefix}_{idx}_nsys.json"),
-        code_diff="",
+        code_diff=ExecutedCodeDiffData("", 10),
     )
 
 
@@ -69,7 +70,7 @@ class TestValidateEvaluationInputs:
             AIInfraExecResult(
                 callwatch=CallwatchData("./gt_0_cw.json"),
                 nsys=NsysData("sim_0_nsys.json"),
-                code_diff="",
+                code_diff=None,
             ),
             _make_run("sim", 1),
         ]
@@ -86,7 +87,7 @@ class TestValidateEvaluationInputs:
             AIInfraExecResult(
                 callwatch=CallwatchData("gt_1_cw.json"),
                 nsys=NsysData("gt_0_nsys.json"),
-                code_diff="",
+                code_diff=None,
             ),
         ]
         sim = [_make_run("sim", 0), _make_run("sim", 1)]
@@ -102,7 +103,7 @@ class TestValidateEvaluationInputs:
     )
     def test_rejects_invalid_relative_paths(self, bad_path: str) -> None:
         gt = [
-            AIInfraExecResult(CallwatchData(bad_path), NsysData("gt_0_nsys.json"), ""),
+            AIInfraExecResult(CallwatchData(bad_path), NsysData("gt_0_nsys.json"), None),
             _make_run("gt", 1),
         ]
         sim = [_make_run("sim", 0), _make_run("sim", 1)]
@@ -154,3 +155,51 @@ class TestValidateEvaluationInputs:
 
         with pytest.raises(ValueError, match="ScalarMean"):
             EvaluatorMethods(methods_dict)
+
+    def test_opt_code_diff_mixin_validation_and_serialization(self) -> None:
+        no_diff = AIInfraExecResult.from_dict(
+            {
+                "callwatch": {"relative_file_path": "a.json"},
+                "nsys": {"relative_file_path": "a.nsys.json"},
+                "no_code_diff": None,
+            }
+        )
+        assert no_diff.code_diff is None
+        assert no_diff.to_dict()["no_code_diff"] is None
+        assert "code_diff" not in no_diff.to_dict()
+
+        with_diff = AIInfraExecResult.from_dict(
+            {
+                "callwatch": {"relative_file_path": "b.json"},
+                "nsys": {"relative_file_path": "b.nsys.json"},
+                "code_diff": {"code_diff": "+x = 1\n", "repomix_line_count": 50},
+            }
+        )
+        assert with_diff.code_diff == ExecutedCodeDiffData("+x = 1\n", 50)
+        assert with_diff.to_dict()["code_diff"] == {
+            "code_diff": "+x = 1\n",
+            "repomix_line_count": 50,
+        }
+
+        # Reject legacy bare string code_diff
+        with pytest.raises(TypeError, match="ExecutedCodeDiffData"):
+            AIInfraExecResult.from_dict(
+                {
+                    "callwatch": {"relative_file_path": "c.json"},
+                    "nsys": {"relative_file_path": "c.nsys.json"},
+                    "code_diff": "",
+                }
+            )
+        # Reject conflicting Oneof branches
+        with pytest.raises(ValueError, match="cannot specify both"):
+            AIInfraExecResult.from_dict(
+                {
+                    "callwatch": {"relative_file_path": "d.json"},
+                    "nsys": {"relative_file_path": "d.nsys.json"},
+                    "code_diff": {"code_diff": "", "repomix_line_count": 0},
+                    "no_code_diff": None,
+                }
+            )
+        # Reject negative repomix_line_count
+        with pytest.raises(ValueError, match="non-negative"):
+            ExecutedCodeDiffData(code_diff="", repomix_line_count=-1)

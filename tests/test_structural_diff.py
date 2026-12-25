@@ -189,11 +189,11 @@ class TestIsolatedAdapterBehavior:
             {"seq_metric": MetricFunction(extractor=seq_extractor, calc_metric="StructuralDiff")}
         )
         runs_gt = [
-            AIInfraExecResult(CallwatchData(f"gt_{i}.json"), NsysData(f"gt_{i}.nsys.json"), "")
+            AIInfraExecResult(CallwatchData(f"gt_{i}.json"), NsysData(f"gt_{i}.nsys.json"), None)
             for i in range(2)
         ]
         runs_sim = [
-            AIInfraExecResult(CallwatchData(f"sim_{i}.json"), NsysData(f"sim_{i}.nsys.json"), "")
+            AIInfraExecResult(CallwatchData(f"sim_{i}.json"), NsysData(f"sim_{i}.nsys.json"), None)
             for i in range(2)
         ]
         outcome = evaluate_general_metrics(

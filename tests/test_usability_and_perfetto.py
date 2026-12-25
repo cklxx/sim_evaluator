@@ -224,3 +224,45 @@ def test_format_report_markdown_on_error() -> None:
     assert "### Fail Case" in rendered
     assert "`ERROR`" in rendered
     assert "boom" in rendered
+
+
+@pytest.mark.skipif(not is_rp_expr_available(), reason="lixinqi/rp_expr not installed")
+def test_cli_from_dir_no_code_diff_and_repomix_auto_discovery(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seq = ["cudaMalloc", "cudaLaunchKernel", "cudaFree"]
+    calls = ["train.py:forward", "train.py:step"]
+    for i in range(2):
+        _write_callwatch_json(tmp_path / f"gt_{i}_cw.json", calls)
+        _write_cupti_sqlite(tmp_path / f"gt_{i}.sqlite", seq, pid=300 + i)
+        _write_callwatch_json(tmp_path / f"sim_{i}_cw.json", calls)
+        _write_metaops_jsonl_gz(tmp_path / f"sim_{i}.jsonl.gz", seq)
+
+    # 1. --no-code-diff omits executed_code_line_difference and emits no_code_diff
+    req_no_cd = tmp_path / "req_no_cd.json"
+    rc = main(["from-dir", str(tmp_path), "--no-code-diff", "--save-request", str(req_no_cd)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "executed_code_line_difference" not in payload["ok"]["metrics"]
+    saved = json.loads(req_no_cd.read_text(encoding="utf-8"))
+    assert "no_code_diff" in saved["result"]["ground_truth"][0]
+
+    # 2. Auto-discover *_repomix.xml + *.diff
+    for i in range(2):
+        (tmp_path / f"gt_{i}_repomix.xml").write_text(
+            '<files>\n<file path="a.py">\nline1\nline2\nline3\nline4\n</file>\n</files>\n',
+            encoding="utf-8",
+        )
+        (tmp_path / f"sim_{i}_repomix.xml").write_text(
+            '<files>\n<file path="a.py">\nline1\nline2\nline3\nline4\nline5\n</file>\n</files>\n',
+            encoding="utf-8",
+        )
+        (tmp_path / f"sim_{i}.diff").write_text("+line5\n", encoding="utf-8")
+
+    rc2 = main(["from-dir", str(tmp_path)])
+    assert rc2 == 0
+    payload2 = json.loads(capsys.readouterr().out)
+    cd_metric = payload2["ok"]["metrics"]["executed_code_line_difference"]
+    # 1 added line / (4 + 5) = 1/9; both sim runs share identical diff -> sim intrinsic 0.0
+    assert cd_metric["simulated_value"]["value"] == 0.0
+    assert abs(cd_metric["comparison_statistics"]["mean"]["value"] - 1.0 / 9.0) < 1e-12
