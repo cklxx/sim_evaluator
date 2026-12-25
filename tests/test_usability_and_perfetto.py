@@ -112,6 +112,23 @@ def test_parse_metaops_jsonl_and_gz(tmp_path: Path) -> None:
     assert tl_raw.threads["main"][0] == "cuda:cudaMalloc_v3020"
     assert len(tl_raw.threads["main"]) == 4
 
+    # Mixed stream JSONL (cuda_runtime + math_comm) must isolate cuda_runtime stream
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(
+        "\n".join(
+            [
+                json.dumps({"api": "cudaMalloc", "stream": "cuda_runtime", "t_us": 1.0}),
+                json.dumps({"api": "cudaLaunchKernel", "stream": "cuda_runtime", "t_us": 2.0}),
+                json.dumps({"api": "cudaDeviceSynchronize", "stream": "math_comm", "t_us": 3.0}),
+                json.dumps({"api": "cublasLtMatmul", "stream": "math_comm", "t_us": 4.0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tl_mixed = load_nsys_timelines(mixed, mode="canonical_cuda")
+    assert tl_mixed.threads["cuda_runtime"] == ("cudaMalloc", "cudaLaunchKernel")
+
 
 def test_discover_request_from_dir_errors_when_too_few_runs(tmp_path: Path) -> None:
     _write_callwatch_json(tmp_path / "gt_0_cw.json", ["step"])

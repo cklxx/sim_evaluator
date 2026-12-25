@@ -16,6 +16,7 @@ from typing import Any
 
 from .adapters.nsys import (
     CANONICAL_CUDA_RUNTIME_APIS,
+    _extract_cupti_real_gpu_timed_events,
     canonicalize_cuda_api_name,
     export_nsys_rep_to_sqlite,
 )
@@ -73,86 +74,14 @@ def _load_timed_canonical_events(
 
         raw_timed: list[tuple[int, int, str]] = []
         if cupti_cnt > 0:
-            pid_rows = conn.execute(
-                """
-                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-                FROM CUPTI_ACTIVITY_KIND_RUNTIME
-                WHERE globalTid IS NOT NULL AND start IS NOT NULL
-                GROUP BY pid
-                ORDER BY cnt DESC
-                """
-            ).fetchall()
-            active = sorted(int(r[0]) for r in pid_rows if int(r[1]) > 100)
-            if not active and pid_rows:
-                active = [int(pid_rows[0][0])]
-            if not active:
-                return []
-            target_pid = active[min(rank_index, len(active) - 1)]
-
-            r_cols = {
-                r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")
-            }
-            end_expr = "r.end" if "end" in r_cols else "r.start + 1000"
-            corr_expr = "r.correlationId" if "correlationId" in r_cols else "-1"
-            rt_rows = [
-                (int(st), int(en), str(name), int(cid))
-                for st, en, name, cid in conn.execute(
-                    f"""
-                    SELECT r.start, {end_expr}, s.value, {corr_expr}
-                    FROM CUPTI_ACTIVITY_KIND_RUNTIME r
-                    JOIN StringIds s ON r.nameId = s.id
-                    WHERE ((r.globalTid >> 24) & 16777215) = ? AND r.start IS NOT NULL
-                    ORDER BY r.start ASC
-                    """,
-                    (target_pid,),
-                ).fetchall()
-                if name
-            ]
-            lib_nvtx_ranges: list[tuple[int, int]] = []
-            if "NVTX_EVENTS" in tables:
-                nv_cols = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
-                if "end" in nv_cols:
-                    for ns_s, ns_e, lbl in conn.execute(
-                        """
-                        SELECT n.start, n.end, COALESCE(n.text, s.value)
-                        FROM NVTX_EVENTS n
-                        LEFT JOIN StringIds s ON n.textId = s.id
-                        WHERE ((n.globalTid >> 24) & 16777215) = ?
-                          AND n.start IS NOT NULL AND n.end IS NOT NULL AND n.end > n.start
-                        ORDER BY n.start ASC
-                        """,
-                        (target_pid,),
-                    ).fetchall():
-                        if not lbl:
-                            continue
-                        ls = str(lbl)
-                        ll = ls.lower()
-                        if (
-                            ls.startswith(("nccl", "cublas", "cudnn"))
-                            or "cublas" in ll
-                            or "nccl" in ll
-                        ):
-                            lib_nvtx_ranges.append((int(ns_s), int(ns_e)))
-
-            nv_idx = 0
-            n_nv = len(lib_nvtx_ranges)
-            for st, en, name, _cid in rt_rows:
-                while nv_idx < n_nv and lib_nvtx_ranges[nv_idx][1] < st:
-                    nv_idx += 1
-                in_lib = False
-                for k_idx in range(nv_idx, min(nv_idx + 8, n_nv)):
-                    rs_i, re_i = lib_nvtx_ranges[k_idx]
-                    if rs_i <= st and en <= re_i:
-                        in_lib = True
-                        break
-                    if rs_i > st:
-                        break
-                if in_lib:
-                    continue
-                cname = canonicalize_cuda_api_name(name)
-                if cname in CANONICAL_CUDA_RUNTIME_APIS:
-                    dur = max(en - st, 1000)
-                    raw_timed.append((st, dur, cname))
+            _pid, timed = _extract_cupti_real_gpu_timed_events(
+                conn,
+                tables=tables,
+                target_pid=None,
+                rank_index=rank_index,
+                allowed_apis=CANONICAL_CUDA_RUNTIME_APIS,
+            )
+            raw_timed = [(st, dur, cname) for st, dur, _tid, cname in timed]
         elif "NVTX_EVENTS" in tables:
             nv_cols = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
             et_filter = "AND eventType = 59" if "eventType" in nv_cols else ""
@@ -218,7 +147,8 @@ def _load_timed_canonical_events(
 
 def _load_timed_jsonl(path: Path) -> list[tuple[float, float, str]]:
     opener = gzip.open if path.name.lower().endswith(".gz") else open
-    events: list[tuple[float, float, str]] = []
+    raw_items: list[tuple[float, float, str, str | None]] = []
+    has_cuda_runtime_stream = False
     with opener(path, "rt", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -237,7 +167,16 @@ def _load_timed_jsonl(path: Path) -> list[tuple[float, float, str]]:
             dur_raw = obj.get("dur_us", obj.get("dur", 5.0))
             t_us = float(t_raw) if isinstance(t_raw, (int, float)) else 0.0
             dur_us = max(float(dur_raw) if isinstance(dur_raw, (int, float)) else 5.0, 1.0)
-            events.append((t_us, dur_us, cname))
+            stream_raw = obj.get("stream")
+            stream_name = str(stream_raw) if isinstance(stream_raw, str) else None
+            if stream_name == "cuda_runtime":
+                has_cuda_runtime_stream = True
+            raw_items.append((t_us, dur_us, cname, stream_name))
+    events = [
+        (t, d, name)
+        for t, d, name, sname in raw_items
+        if (not has_cuda_runtime_stream) or sname == "cuda_runtime"
+    ]
     if not events:
         return []
     events.sort(key=lambda item: item[0])

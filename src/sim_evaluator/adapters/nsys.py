@@ -524,14 +524,19 @@ def _parse_nvtx_zero_gpu_canonical(
     )
 
 
-def _parse_cupti_real_gpu_canonical(
+def _extract_cupti_real_gpu_timed_events(
     conn: sqlite3.Connection,
     *,
     tables: set[str],
     target_pid: int | None,
     rank_index: int,
     allowed_apis: frozenset[str],
-) -> NsysThreadTimelines:
+) -> tuple[int | None, list[tuple[int, int, int, str]]]:
+    """Extract `(start_ns, dur_ns, tid, canonical_api)` for Real-GPU CUPTI runtime traces.
+
+    Shared by `parse_nsys_sqlite_canonical_cuda` and `perfetto.py` so structural evaluation
+    and Perfetto visual timelines always apply the exact same cuBLAS/NCCL/cuDNN v9 filters.
+    """
     pid_rows = [
         (int(r[0]), int(r[1]))
         for r in conn.execute(
@@ -552,7 +557,7 @@ def _parse_cupti_real_gpu_canonical(
         source_desc="nsys CUPTI_ACTIVITY_KIND_RUNTIME",
     )
     if selected_pid is None:
-        return NsysThreadTimelines(source="nsys_cupti_real_gpu", threads={"cuda_runtime": ()})
+        return None, []
 
     r_cols = {row[1] for row in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")}
     has_end = "end" in r_cols
@@ -677,14 +682,37 @@ def _parse_cupti_real_gpu_canonical(
                     continue
                 break
 
-    events_with_tid: list[tuple[int, int, str]] = []
-    for idx_r, (start_ns, _end_ns, tid, raw_name, _corr_id) in enumerate(rt_rows):
+    timed_events: list[tuple[int, int, int, str]] = []
+    for idx_r, (start_ns, end_ns, tid, raw_name, _corr_id) in enumerate(rt_rows):
         if is_lib_internal[idx_r]:
             continue
         cname = canonicalize_cuda_api_name(raw_name)
         if cname in allowed_apis:
-            events_with_tid.append((start_ns, tid, cname))
+            dur_ns = max(end_ns - start_ns, 1000)
+            timed_events.append((start_ns, dur_ns, tid, cname))
 
+    return selected_pid, timed_events
+
+
+def _parse_cupti_real_gpu_canonical(
+    conn: sqlite3.Connection,
+    *,
+    tables: set[str],
+    target_pid: int | None,
+    rank_index: int,
+    allowed_apis: frozenset[str],
+) -> NsysThreadTimelines:
+    selected_pid, timed_events = _extract_cupti_real_gpu_timed_events(
+        conn,
+        tables=tables,
+        target_pid=target_pid,
+        rank_index=rank_index,
+        allowed_apis=allowed_apis,
+    )
+    if selected_pid is None:
+        return NsysThreadTimelines(source="nsys_cupti_real_gpu", threads={"cuda_runtime": ()})
+
+    events_with_tid = [(st, tid, cname) for st, _dur, tid, cname in timed_events]
     return _build_canonical_thread_map(
         selected_pid,
         events_with_tid,
@@ -708,7 +736,8 @@ def parse_metaops_jsonl_trace(
         raise FileNotFoundError(f"MetaOps trace file not found: {path}")
 
     opener = gzip.open if path.name.lower().endswith(".gz") else open
-    indexed_events: list[tuple[float, int, str, str]] = []
+    indexed_events: list[tuple[float, int, str, str, str | None]] = []
+    has_cuda_runtime_stream = False
     with opener(path, "rt", encoding="utf-8") as fh:
         for seq_idx, raw_line in enumerate(fh):
             line = raw_line.strip()
@@ -724,14 +753,20 @@ def parse_metaops_jsonl_trace(
             ts = float(t_val) if isinstance(t_val, (int, float)) else float(seq_idx)
             tid_raw = obj.get("tid")
             tid_key = str(tid_raw) if tid_raw is not None else "main"
-            indexed_events.append((ts, seq_idx, tid_key, raw_api))
+            stream_raw = obj.get("stream")
+            stream_name = str(stream_raw) if isinstance(stream_raw, str) else None
+            if stream_name == "cuda_runtime":
+                has_cuda_runtime_stream = True
+            indexed_events.append((ts, seq_idx, tid_key, raw_api, stream_name))
 
     indexed_events.sort(key=lambda item: (item[0], item[1]))
 
     if mode == "canonical_cuda":
         all_seq: list[str] = []
         per_tid: dict[str, list[str]] = {}
-        for _ts, _idx, tid_key, raw_api in indexed_events:
+        for _ts, _idx, tid_key, raw_api, stream_name in indexed_events:
+            if has_cuda_runtime_stream and stream_name != "cuda_runtime":
+                continue
             cname = canonicalize_cuda_api_name(raw_api)
             if cname not in allowed_apis:
                 continue
@@ -752,7 +787,7 @@ def parse_metaops_jsonl_trace(
         return NsysThreadTimelines(source="metaops_jsonl", threads=threads)
 
     raw_per_tid: dict[str, list[str]] = {}
-    for _ts, _idx, tid_key, raw_api in indexed_events:
+    for _ts, _idx, tid_key, raw_api, _stream_name in indexed_events:
         raw_per_tid.setdefault(tid_key, []).append(f"cuda:{raw_api}")
     if not raw_per_tid:
         return NsysThreadTimelines(source="metaops_jsonl", threads={"main": ()})

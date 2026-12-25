@@ -258,6 +258,50 @@ class TestCodeDiffAndRegistryExtensibility:
         assert parse_code_diff_changed_lines("") == {}
         assert parse_code_diff_changed_lines("   \n\t\n") == {}
 
+        # Inside a unified-diff hunk, source lines starting with '++' or '--' become '+++' / '---'
+        # and MUST be counted as real additions/deletions rather than dropped as file headers!
+        hunk_triple_prefix = (
+            "--- a/notes.md\n"
+            "+++ b/notes.md\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old horizontal rule\n"
+            "+++ new plus prefix\n"
+            " unchanged\n"
+        )
+        assert count_code_diff_added_deleted_lines(hunk_triple_prefix) == (1, 1)
+
+    def test_same_line_edit_in_different_files_not_falsely_zero(self) -> None:
+        diff_a = "--- a/foo.py\n+++ b/foo.py\n@@ -1,1 +1,2 @@\n pass\n+x = 1\n"
+        diff_b = "--- a/bar.py\n+++ b/bar.py\n@@ -1,1 +1,2 @@\n pass\n+x = 1\n"
+        gt = [
+            AIInfraExecResult(
+                CallwatchData(f"gt_{i}.json"),
+                NsysData(f"gt_{i}.nsys.json"),
+                ExecutedCodeDiffData("", 10),
+            )
+            for i in range(2)
+        ]
+        sim = [
+            AIInfraExecResult(
+                CallwatchData("sim_0.json"),
+                NsysData("sim_0.nsys.json"),
+                ExecutedCodeDiffData(diff_a, 11),
+            ),
+            AIInfraExecResult(
+                CallwatchData("sim_1.json"),
+                NsysData("sim_1.nsys.json"),
+                ExecutedCodeDiffData(diff_b, 11),
+            ),
+        ]
+        out = evaluate_general_metrics(
+            result=AIInfraSimResult(gt, sim),
+            spec=EvaluatorSpec(["executed_code_line_difference"], [1.0]),
+            methods=default_evaluator_methods(),
+            extra_data_root_dir=".",
+        )
+        assert not out.is_ok
+        assert out.error is not None and "pair_diff_resolver" in out.error
+
     def test_count_repomix_source_lines_ignores_packaging_wrappers(self) -> None:
         xml_doc = (
             "<file_summary>Ignored summary</file_summary>\n"

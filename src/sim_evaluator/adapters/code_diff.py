@@ -40,9 +40,77 @@ _DIFF_HEADER_PREFIXES: tuple[str, ...] = (
     "\\ ",
 )
 
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
 _REPOMIX_XML_FILE_OPEN = re.compile(r'^\s*<file\s+path="[^"]*"\s*>\s*$')
 _REPOMIX_XML_FILE_CLOSE = re.compile(r"^\s*</file>\s*$")
 _REPOMIX_TEXT_DIVIDER = re.compile(r"^={8,}\s*$")
+
+
+def _iter_diff_changes(code_diff: str) -> list[tuple[str, str]]:
+    """Yield `(file_path, changed_line)` for added (`+`) and deleted (`-`) lines.
+
+    Tracks unified-diff hunk line counts so source lines starting with `++` or `--`
+    inside a `@@ ... @@` hunk (encoded as `+++` / `---`) are counted accurately instead
+    of being dropped as file headers, while keeping file context so identical edits in
+    different files remain distinct.
+    """
+    if not isinstance(code_diff, str):
+        raise TypeError(f"code_diff must be str, got {type(code_diff).__name__}")
+    lines = code_diff.splitlines()
+    if not any(line.strip() for line in lines):
+        return []
+
+    changes: list[tuple[str, str]] = []
+    current_file = ""
+    old_rem = 0
+    new_rem = 0
+    in_hunk = False
+
+    for line in lines:
+        if in_hunk:
+            if line.startswith("\\ "):
+                continue
+            if line.startswith("+"):
+                changes.append((current_file, line))
+                new_rem -= 1
+            elif line.startswith("-"):
+                changes.append((current_file, line))
+                old_rem -= 1
+            elif line.startswith(" ") or line == "":
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                # Unexpected header before hunk exhausted: exit hunk and re-process below
+                in_hunk = False
+                old_rem = 0
+                new_rem = 0
+            if in_hunk:
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match is not None:
+            old_rem = int(hunk_match.group("old_count") or "1")
+            new_rem = int(hunk_match.group("new_count") or "1")
+            in_hunk = old_rem > 0 or new_rem > 0
+            continue
+
+        if line.startswith("+++ "):
+            target = line[4:].strip().split("\t", 1)[0]
+            if target.startswith("b/"):
+                target = target[2:]
+            current_file = target
+            continue
+        if line.startswith(_DIFF_HEADER_PREFIXES):
+            continue
+        if line.startswith(("+", "-")):
+            changes.append((current_file, line))
+
+    return changes
 
 
 def parse_code_diff_changed_lines(code_diff: str) -> dict[str, int]:
@@ -51,30 +119,17 @@ def parse_code_diff_changed_lines(code_diff: str) -> dict[str, int]:
     Ignores diff file headers (`diff --git`, `index`, `--- `, `+++ `), hunk markers
     (`@@ `), mode/rename metadata, no-newline markers (`\\ `), and unchanged context lines.
     """
-    if not isinstance(code_diff, str):
-        raise TypeError(f"code_diff must be str, got {type(code_diff).__name__}")
-    lines = code_diff.splitlines()
-    if not any(line.strip() for line in lines):
-        return {}
-
     counts: Counter[str] = Counter()
-    for line in lines:
-        if line.startswith(_DIFF_HEADER_PREFIXES):
-            continue
-        if line.startswith(("+", "-")):
-            counts[line] += 1
+    for _file_path, line in _iter_diff_changes(code_diff):
+        counts[line] += 1
     return dict(counts)
 
 
 def count_code_diff_added_deleted_lines(code_diff: str) -> tuple[int, int]:
     """Return `(added_lines, deleted_lines)` excluding diff headers and unchanged context."""
-    if not isinstance(code_diff, str):
-        raise TypeError(f"code_diff must be str, got {type(code_diff).__name__}")
     added = 0
     deleted = 0
-    for line in code_diff.splitlines():
-        if line.startswith(_DIFF_HEADER_PREFIXES):
-            continue
+    for _file_path, line in _iter_diff_changes(code_diff):
         if line.startswith("+"):
             added += 1
         elif line.startswith("-"):
@@ -299,7 +354,7 @@ def _pairwise_code_diff_distance(
     if right_changed == 0:
         return _compute_distance_from_counts(left_add, left_del, left_lines, right_lines)
 
-    if parse_code_diff_changed_lines(left_diff) == parse_code_diff_changed_lines(right_diff):
+    if Counter(_iter_diff_changes(left_diff)) == Counter(_iter_diff_changes(right_diff)):
         return _compute_distance_from_counts(0, 0, left_lines, right_lines)
 
     raise ValueError(
