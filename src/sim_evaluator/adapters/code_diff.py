@@ -180,6 +180,7 @@ def count_repomix_source_lines(repomix_document: str) -> int:
     if has_text_file_header:
         in_file = False
         total = 0
+        current_block: list[str] = []
         idx = 0
         while idx < len(lines):
             if (
@@ -188,6 +189,12 @@ def count_repomix_source_lines(repomix_document: str) -> int:
                 and lines[idx + 1].startswith("File: ")
                 and _REPOMIX_TEXT_DIVIDER.match(lines[idx + 2])
             ):
+                if in_file:
+                    # Repomix plain style inserts 1 blank separator line before next File: block
+                    if current_block and current_block[-1] == "":
+                        current_block.pop()
+                    total += len(current_block)
+                    current_block = []
                 in_file = True
                 idx += 3
                 continue
@@ -197,12 +204,20 @@ def count_repomix_source_lines(repomix_document: str) -> int:
                 and _REPOMIX_TEXT_DIVIDER.match(lines[idx + 2])
                 and not lines[idx + 1].startswith("File: ")
             ):
+                if in_file:
+                    # Repomix plain style pads blank lines before the End of Codebase footer
+                    while current_block and current_block[-1] == "":
+                        current_block.pop()
+                    total += len(current_block)
+                    current_block = []
                 in_file = False
                 idx += 3
                 continue
             if in_file:
-                total += 1
+                current_block.append(lines[idx])
             idx += 1
+        if in_file and current_block:
+            total += len(current_block)
         return total
 
     # 3. Markdown repomix format: ## File: ... followed by fenced code block

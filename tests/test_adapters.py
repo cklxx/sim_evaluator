@@ -329,10 +329,15 @@ class TestCodeDiffAndRegistryExtensibility:
             "================\n"
             "line1\n"
             "line2\n"
+            "\n"
             "================\n"
             "File: b.py\n"
             "================\n"
             "line3\n"
+            "\n\n\n"
+            "================\n"
+            "End of Codebase\n"
+            "================\n"
         )
         assert count_repomix_source_lines(txt_doc) == 3
 
