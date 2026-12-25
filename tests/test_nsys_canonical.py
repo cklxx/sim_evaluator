@@ -59,6 +59,8 @@ def _build_real_gpu_cupti_sqlite(path: Path, *, pid: int = 1000, autograd_tid: i
             (10, "cublasLtMatmul"),
             (11, "cudnn_graph_flash_fwd_kernel"),
             (12, "ncclAllReduce"),
+            (13, "cuLibraryLoadData"),
+            (14, "cudaStreamIsCapturing_v10000"),
         ]
         conn.executemany("INSERT INTO StringIds VALUES (?, ?)", strings)
 
@@ -75,10 +77,17 @@ def _build_real_gpu_cupti_sqlite(path: Path, *, pid: int = 1000, autograd_tid: i
             (gt_main, 300, 310, 3, 4),  # cudaLaunchKernel
             # Closed-source cuBLAS internal launch inside NVTX span [350, 450] -> MUST be stripped
             (gt_main, 370, 380, 3, 5),
-            # Closed-source cuDNN v9 private scratchpad (malloc + small memset) + cudnn kernel
+            # Closed-source cuDNN v9 handle-init scratchpad (malloc + memset + cuLibraryLoadData)
             (gt_main, 500, 505, 1, 6),
             (gt_main, 510, 515, 8, 7),  # small 4 KiB memset
+            (gt_main, 517, 519, 13, 15),  # cuLibraryLoadData (cuDNN init marker)
             (gt_main, 520, 525, 3, 8),  # cudnn kernel launch
+            # Genuine PyTorch CUDACachingAllocator cudaMalloc right before a cuDNN SDPA launch:
+            # MUST NOT be stripped (preceded by cudaStreamIsCapturing, no cuDNN init marker).
+            (gt_main, 540, 542, 14, 16),  # cudaStreamIsCapturing_v10000
+            (gt_main, 545, 550, 1, 17),  # PyTorch cudaMalloc (MUST BE KEPT)
+            (gt_main, 555, 557, 8, 18),  # cuDNN 4-byte scratch memset (MUST BE STRIPPED)
+            (gt_main, 560, 565, 3, 19),  # cuDNN kernel launch (MUST BE STRIPPED)
             # PyTorch direct calls on main
             (gt_main, 600, 610, 5, 9),  # cudaEventRecord
             (gt_main, 700, 710, 6, 10),  # cudaStreamWaitEvent
@@ -99,13 +108,19 @@ def _build_real_gpu_cupti_sqlite(path: Path, *, pid: int = 1000, autograd_tid: i
                 (gt_main, 750, 850, 59, None, 12),  # ncclAllReduce
             ],
         )
-        conn.execute(
+        conn.executemany(
             "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?)",
-            (gt_main, 8, 11),
+            [
+                (gt_main, 8, 11),
+                (gt_main, 19, 11),
+            ],
         )
-        conn.execute(
+        conn.executemany(
             "INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (?, ?, ?)",
-            (gt_main, 7, 4096),
+            [
+                (gt_main, 7, 4096),
+                (gt_main, 18, 4),
+            ],
         )
         conn.commit()
     finally:
@@ -135,6 +150,7 @@ def _build_zero_gpu_nvtx_sqlite(path: Path, *, pid: int = 2000, autograd_tid: in
             (gt_main, 200, 201, 59, "cudaMemcpyAsync", None),
             (gt_main, 300, 301, 59, "cudaLaunchKernel", None),
             (gt_main, 400, 401, 59, "cublasLtMatmul", None),  # non-runtime math API ignored here
+            (gt_main, 545, 546, 59, "cudaMalloc", None),  # PyTorch allocator malloc before SDPA
             (gt_main, 600, 601, 59, "cudaEventRecord", None),
             (gt_main, 700, 701, 59, "cudaStreamWaitEvent", None),
             (gt_bwd, 900, 901, 59, "cudaLaunchKernel", None),
@@ -170,6 +186,7 @@ def test_canonical_cuda_aligns_real_cupti_and_zero_gpu_nvtx(tmp_path: Path) -> N
         "cudaMalloc",
         "cudaMemcpyAsync",
         "cudaLaunchKernel",
+        "cudaMalloc",
         "cudaEventRecord",
         "cudaStreamWaitEvent",
         "cudaStreamSynchronize",
@@ -179,6 +196,7 @@ def test_canonical_cuda_aligns_real_cupti_and_zero_gpu_nvtx(tmp_path: Path) -> N
         "cudaMalloc",
         "cudaMemcpyAsync",
         "cudaLaunchKernel",
+        "cudaMalloc",
         "cudaEventRecord",
         "cudaStreamWaitEvent",
         "cudaLaunchKernel",
@@ -219,7 +237,7 @@ def test_nsys_rep_reuses_sibling_sqlite_and_errors_without_nsys_cli(tmp_path: Pa
         resolved = export_nsys_rep_to_sqlite(rep)
         assert resolved == sib
         tl = load_nsys_timelines(rep, mode="canonical_cuda")
-        assert len(tl.select_thread("cuda_runtime")) == 8
+        assert len(tl.select_thread("cuda_runtime")) == 9
 
 
 @pytest.mark.skipif(not is_rp_expr_available(), reason="requires lixinqi/rp_expr")

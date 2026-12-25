@@ -658,16 +658,35 @@ def _extract_cupti_real_gpu_timed_events(
         if in_lib or (corr_id >= 0 and corr_id in cudnn_kernel_corrs):
             is_lib_internal[idx_r] = True
 
+    # cuDNN v9 init-time allocations (before cuModuleLoadData / cuLibraryLoadData /
+    # cudaStreamCreateWithFlags) are library-internal, whereas PyTorch CUDACachingAllocator
+    # cudaMalloc calls (always preceded on the same thread by cudaStreamIsCapturing) must
+    # NEVER be stripped even when immediately followed by a cuDNN 4-byte memset + launch.
+    cudnn_init_markers = (
+        "cuModuleLoadData",
+        "cuLibraryLoadData",
+        "cudaStreamCreateWithFlags",
+        "cudaHostAlloc",
+    )
     if cudnn_kernel_corrs:
-        for idx_r, (_st, _en, _tid, _raw_name, corr_id) in enumerate(rt_rows):
+        for idx_r, (_st, _en, tid, _raw_name, corr_id) in enumerate(rt_rows):
             if corr_id not in cudnn_kernel_corrs:
                 continue
             j = idx_r - 1
+            saw_cudnn_init = False
             while j >= 0:
+                if rt_rows[j][2] != tid:
+                    j -= 1
+                    continue
                 if is_lib_internal[j]:
                     j -= 1
                     continue
-                prev_cname = canonicalize_cuda_api_name(rt_rows[j][3])
+                raw_j = rt_rows[j][3]
+                if any(raw_j.startswith(m) for m in cudnn_init_markers):
+                    saw_cudnn_init = True
+                    j -= 1
+                    continue
+                prev_cname = canonicalize_cuda_api_name(raw_j)
                 prev_corr = rt_rows[j][4]
                 if prev_cname not in allowed_apis:
                     j -= 1
@@ -677,6 +696,22 @@ def _extract_cupti_real_gpu_timed_events(
                     j -= 1
                     continue
                 if prev_cname in ("cudaMalloc", "cudaFree"):
+                    if not saw_cudnn_init:
+                        break
+                    # Check if immediately preceded on the same thread by cudaStreamIsCapturing
+                    # (PyTorch CUDACachingAllocator signature).
+                    preceded_by_capture = False
+                    seen_same_tid = 0
+                    k = j - 1
+                    while k >= 0 and seen_same_tid < 2:
+                        if rt_rows[k][2] == tid:
+                            seen_same_tid += 1
+                            if rt_rows[k][3].startswith("cudaStreamIsCapturing"):
+                                preceded_by_capture = True
+                                break
+                        k -= 1
+                    if preceded_by_capture:
+                        break
                     is_lib_internal[j] = True
                     j -= 1
                     continue
