@@ -17,6 +17,7 @@ from .adapters import (
     make_nsys_structure_extractor,
     parse_callwatch_report,
     parse_code_diff_changed_lines,
+    parse_metaops_jsonl_trace,
     parse_nsys_sqlite_canonical_cuda,
     parse_nsys_sqlite_threads,
     parse_nsys_timeline_json,
@@ -32,7 +33,14 @@ from .metrics import (
     structural_diff,
     summarize_metric_values,
 )
+from .perfetto import PerfettoExportSummary, export_perfetto_comparison
 from .registry import EvaluatorMethods, default_evaluator_methods
+from .reporting import (
+    DEFAULT_METRIC_IDS,
+    discover_request_from_dir,
+    format_report_markdown,
+    write_request_json,
+)
 from .rp_expr_adapter import (
     LixinqiRpExprAdapter,
     RpExprAdapter,
@@ -89,6 +97,7 @@ __all__ = [
     "CompareCase",
     "CompareCaseTag",
     "CustomMetric",
+    "DEFAULT_METRIC_IDS",
     "DotResult",
     "EvaluationOutcome",
     "EvaluationReport",
@@ -110,6 +119,7 @@ __all__ = [
     "NsysParseMode",
     "NsysThreadTimelines",
     "ParsedCallwatchReport",
+    "PerfettoExportSummary",
     "RpExprAdapter",
     "RpExprUnavailableError",
     "SeqFeature",
@@ -120,9 +130,11 @@ __all__ = [
     "ValidationResult",
     "canonicalize_cuda_api_name",
     "default_evaluator_methods",
+    "discover_request_from_dir",
     "dot",
     "evaluate_general_metrics",
     "export_nsys_rep_to_sqlite",
+    "export_perfetto_comparison",
     "extract_callwatch_call_order_feature",
     "extract_callwatch_stack_feature",
     "extract_executed_code_diff_feature",
@@ -130,11 +142,13 @@ __all__ = [
     "extract_nsys_structure_feature",
     "featurewise_gini",
     "flatten_compare_case",
+    "format_report_markdown",
     "is_rp_expr_available",
     "load_nsys_timelines",
     "make_nsys_structure_extractor",
     "parse_callwatch_report",
     "parse_code_diff_changed_lines",
+    "parse_metaops_jsonl_trace",
     "parse_nsys_sqlite_canonical_cuda",
     "parse_nsys_sqlite_threads",
     "parse_nsys_timeline_json",
@@ -145,4 +159,5 @@ __all__ = [
     "summarize_metric_values",
     "unflatten_compare_case",
     "validate_evaluation_inputs",
+    "write_request_json",
 ]

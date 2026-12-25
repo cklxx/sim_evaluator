@@ -9,6 +9,7 @@ mechanisms and strips closed-source library internals (cuBLAS/cuDNN/NCCL).
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 import shutil
@@ -691,6 +692,76 @@ def _parse_cupti_real_gpu_canonical(
     )
 
 
+def parse_metaops_jsonl_trace(
+    file_path: str | Path,
+    *,
+    mode: NsysParseMode = "canonical_cuda",
+    allowed_apis: frozenset[str] = CANONICAL_CUDA_RUNTIME_APIS,
+) -> NsysThreadTimelines:
+    """Parse a MetaOps CUDA Runtime trace (``.jsonl`` or ``.jsonl.gz``).
+
+    Each line is a JSON object emitted by ``METAOPS_CUDA_TRACE_LOG`` containing at least
+    ``api`` (or ``name``) and optionally ``t_us``/``ts`` and ``tid``.
+    """
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"MetaOps trace file not found: {path}")
+
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    indexed_events: list[tuple[float, int, str, str]] = []
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for seq_idx, raw_line in enumerate(fh):
+            line = raw_line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, Mapping):
+                continue
+            raw_api = obj.get("api") or obj.get("name")
+            if not isinstance(raw_api, str) or not raw_api:
+                continue
+            t_val = obj.get("t_us", obj.get("ts", float(seq_idx)))
+            ts = float(t_val) if isinstance(t_val, (int, float)) else float(seq_idx)
+            tid_raw = obj.get("tid")
+            tid_key = str(tid_raw) if tid_raw is not None else "main"
+            indexed_events.append((ts, seq_idx, tid_key, raw_api))
+
+    indexed_events.sort(key=lambda item: (item[0], item[1]))
+
+    if mode == "canonical_cuda":
+        all_seq: list[str] = []
+        per_tid: dict[str, list[str]] = {}
+        for _ts, _idx, tid_key, raw_api in indexed_events:
+            cname = canonicalize_cuda_api_name(raw_api)
+            if cname not in allowed_apis:
+                continue
+            all_seq.append(cname)
+            per_tid.setdefault(tid_key, []).append(cname)
+        threads: dict[str, tuple[str, ...]] = {"cuda_runtime": tuple(all_seq)}
+        if not per_tid:
+            return NsysThreadTimelines(source="metaops_jsonl", threads=threads)
+        if list(per_tid.keys()) == ["main"]:
+            threads["main"] = tuple(per_tid["main"])
+        else:
+            sorted_tids = sorted(per_tid.keys(), key=lambda k: (-len(per_tid[k]), k))
+            threads["main"] = tuple(per_tid[sorted_tids[0]])
+            if len(sorted_tids) > 1:
+                threads["autograd"] = tuple(per_tid[sorted_tids[1]])
+            for extra_tid in sorted_tids[2:]:
+                threads[f"tid:{extra_tid}"] = tuple(per_tid[extra_tid])
+        return NsysThreadTimelines(source="metaops_jsonl", threads=threads)
+
+    raw_per_tid: dict[str, list[str]] = {}
+    for _ts, _idx, tid_key, raw_api in indexed_events:
+        raw_per_tid.setdefault(tid_key, []).append(f"cuda:{raw_api}")
+    if not raw_per_tid:
+        return NsysThreadTimelines(source="metaops_jsonl", threads={"main": ()})
+    return NsysThreadTimelines(
+        source="metaops_jsonl",
+        threads={k: tuple(v) for k, v in raw_per_tid.items()},
+    )
+
+
 def load_nsys_timelines(
     file_path: str | Path,
     *,
@@ -698,7 +769,7 @@ def load_nsys_timelines(
     target_pid: int | None = None,
     rank_index: int = 0,
 ) -> NsysThreadTimelines:
-    """Load per-thread NSYS event timelines from `.json`, `.sqlite`, or `.nsys-rep` files."""
+    """Load NSYS event timelines from `.json`, `.jsonl(.gz)`, `.sqlite`, or `.nsys-rep`."""
     if mode not in VALID_NSYS_PARSE_MODES:
         raise ValueError(
             f"Unsupported nsys parse mode {mode!r}; expected one of "
@@ -707,6 +778,9 @@ def load_nsys_timelines(
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"nsys data file not found: {path}")
+    lower_name = path.name.lower()
+    if lower_name.endswith((".jsonl", ".jsonl.gz")):
+        return parse_metaops_jsonl_trace(path, mode=mode)
     suffix = path.suffix.lower()
     if suffix == ".json":
         return parse_nsys_timeline_json(path)
@@ -723,7 +797,7 @@ def load_nsys_timelines(
         return parse_nsys_sqlite_threads(path, target_pid=target_pid)
     raise ValueError(
         f"Unsupported nsys file extension {suffix!r} for {path}; "
-        "expected '.json' (nsys-timeline/1), '.sqlite', or '.nsys-rep'"
+        "expected '.json' (nsys-timeline/1), '.jsonl(.gz)', '.sqlite', or '.nsys-rep'"
     )
 
 
