@@ -1,0 +1,14 @@
+{
+  "format": "nsys-timeline/1",
+  "threads": {
+    "main": ["nvtx:03 enqueue", "osrt:epoll_wait"],
+    "execute": [
+      "nvtx:05 execute",
+      "cuda:cudaLaunchKernel",
+      "cuda:cudaMemcpyAsync",
+      "cuda:cudaLaunchKernel",
+      "cuda:cudaMemcpyAsync",
+      "cuda:cudaStreamSynchronize"
+    ]
+  }
+}

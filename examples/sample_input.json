@@ -1,0 +1,39 @@
+{
+  "extra_data_root_dir": "sample_data",
+  "nsys_thread_name": "execute",
+  "spec": {
+    "metric_ids": [
+      "callwatch_stack_distance",
+      "callwatch_call_order_distance",
+      "nsys_structure_distance",
+      "executed_code_line_difference"
+    ],
+    "weights": [0.25, 0.25, 0.25, 0.25]
+  },
+  "result": {
+    "ground_truth": [
+      {
+        "callwatch": {"relative_file_path": "gt_0_callwatch.json"},
+        "nsys": {"relative_file_path": "gt_0_nsys.json"},
+        "code_diff": ""
+      },
+      {
+        "callwatch": {"relative_file_path": "gt_1_callwatch.json"},
+        "nsys": {"relative_file_path": "gt_1_nsys.json"},
+        "code_diff": ""
+      }
+    ],
+    "simulated": [
+      {
+        "callwatch": {"relative_file_path": "sim_0_callwatch.json"},
+        "nsys": {"relative_file_path": "sim_0_nsys.json"},
+        "code_diff": ""
+      },
+      {
+        "callwatch": {"relative_file_path": "sim_1_callwatch.json"},
+        "nsys": {"relative_file_path": "sim_1_nsys.json"},
+        "code_diff": "--- a/runner.py\n+++ b/runner.py\n@@ -1,2 +1,3 @@\n def step():\n+    use_mock = True\n     return 0\n"
+      }
+    ]
+  }
+}

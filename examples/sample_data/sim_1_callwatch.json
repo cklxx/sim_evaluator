@@ -1,0 +1,36 @@
+{
+  "format": "callwatch/1",
+  "filter": "python",
+  "scope": "user-code",
+  "allowed_dirs": [],
+  "stats": {"calls": 9, "hits": 9, "unique": 3, "suppressed": 0},
+  "hits": [
+    {
+      "index": 1,
+      "target": "train.forward",
+      "count": 4,
+      "frames": [
+        {"file": "train.py", "path": "/app/train.py", "line": 10, "function": "run_step", "qualname": "run_step", "module": "train", "source": null},
+        {"file": "train.py", "path": "/app/train.py", "line": 22, "function": "forward", "qualname": "forward", "module": "train", "source": null}
+      ]
+    },
+    {
+      "index": 2,
+      "target": "train.backward",
+      "count": 3,
+      "frames": [
+        {"file": "train.py", "path": "/app/train.py", "line": 12, "function": "run_step", "qualname": "run_step", "module": "train", "source": null},
+        {"file": "train.py", "path": "/app/train.py", "line": 30, "function": "backward", "qualname": "backward", "module": "train", "source": null}
+      ]
+    },
+    {
+      "index": 3,
+      "target": "ckpt.save",
+      "count": 2,
+      "frames": [
+        {"file": "train.py", "path": "/app/train.py", "line": 14, "function": "run_step", "qualname": "run_step", "module": "train", "source": null},
+        {"file": "ckpt.py", "path": "/app/ckpt.py", "line": 5, "function": "save", "qualname": "save", "module": "ckpt", "source": null}
+      ]
+    }
+  ]
+}
