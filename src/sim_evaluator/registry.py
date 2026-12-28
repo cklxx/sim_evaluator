@@ -1,4 +1,4 @@
-"""Extensible metric registry (`EvaluatorMethods`) and built-in per-thread feature getters."""
+"""Extensible metric registry (`EvaluatorMethods`) and built-in thread feature selectors."""
 
 from __future__ import annotations
 
@@ -6,72 +6,112 @@ from collections.abc import Iterator, Mapping
 
 from .types import (
     BUILTIN_CALC_METRIC_NAMES,
+    BUILTIN_THREAD_FEATURE_SELECTOR_NAMES,
     BUILTIN_THREAD_MATCHER_NAMES,
     AIInfraExecResult,
     ComparableFeature,
+    MetricBoundary,
     MetricFunction,
     MetricId,
     MultiSetFeature,
-    ThreadFeatureGetter,
+    SelectThreadFeature,
     ThreadId,
     ThreadMatcher,
 )
 from .validation import validate_metric_id
 
 
-def get_callwatch_stack_thread_feature(
+def select_callwatch_stack_counts(
     run: AIInfraExecResult,
     thread_id: ThreadId,
-) -> ComparableFeature | None:
-    """Return `set_feature` for `thread_id` from `run.callwatch`, or `None` if absent."""
+) -> ComparableFeature:
+    """Built-in selector `CallwatchStackCounts`: strict lookup returning `set_feature`."""
     tdata = run.callwatch.thread_id2stack_sets.get(thread_id)
     if tdata is None:
-        return None
+        raise ValueError(
+            f"Missing required CallwatchStackCounts feature for thread {thread_id!r}"
+        )
     return ComparableFeature.set_feature(MultiSetFeature.from_counts(tdata.stack_counts))
 
 
-def get_callwatch_order_thread_feature(
+def select_callwatch_stack_seq(
     run: AIInfraExecResult,
     thread_id: ThreadId,
-) -> ComparableFeature | None:
-    """Return `seq_feature` for `thread_id` from `run.callwatch`, or `None` if absent."""
+) -> ComparableFeature:
+    """Built-in selector `CallwatchStackSeq`: strict lookup returning `seq_feature`."""
     tdata = run.callwatch.thread_id2stack_sets.get(thread_id)
     if tdata is None:
-        return None
+        raise ValueError(
+            f"Missing required CallwatchStackSeq feature for thread {thread_id!r}"
+        )
     return ComparableFeature.seq_feature(tdata.stack_seq)
 
 
-def get_nsys_timeline_thread_feature(
+def select_nsys_timeline(
     run: AIInfraExecResult,
     thread_id: ThreadId,
-) -> ComparableFeature | None:
-    """Return `seq_feature` for `$thread_id` from `run.nsys`, or `None` if absent."""
+) -> ComparableFeature:
+    """Built-in selector `NsysTimeline`: strict lookup of `$thread_id` returning `seq_feature`."""
     timelines = run.nsys.thread_timelines()
     seq = timelines.get(thread_id)
     if seq is None:
-        return None
+        raise ValueError(
+            f"Missing required NsysTimeline feature for thread {thread_id!r}"
+        )
     return ComparableFeature.seq_feature(seq)
 
 
-BUILTIN_THREAD_FEATURE_GETTERS: dict[MetricId, ThreadFeatureGetter] = {
-    "callwatch_stack_distance": get_callwatch_stack_thread_feature,
-    "callwatch_call_order_distance": get_callwatch_order_thread_feature,
-    "nsys_structure_distance": get_nsys_timeline_thread_feature,
+# Backward-compatible aliases (all enforce rev-3318 strict source presence)
+get_callwatch_stack_thread_feature = select_callwatch_stack_counts
+get_callwatch_order_thread_feature = select_callwatch_stack_seq
+get_nsys_timeline_thread_feature = select_nsys_timeline
+
+THREAD_FEATURE_SELECTOR_MAP: dict[str, SelectThreadFeature] = {
+    "CallwatchStackCounts": select_callwatch_stack_counts,
+    "CallwatchStackSeq": select_callwatch_stack_seq,
+    "NsysTimeline": select_nsys_timeline,
+}
+
+BUILTIN_THREAD_FEATURE_GETTERS: dict[MetricId, SelectThreadFeature] = {
+    "callwatch_stack_distance": select_callwatch_stack_counts,
+    "callwatch_call_order_distance": select_callwatch_stack_seq,
+    "nsys_structure_distance": select_nsys_timeline,
+}
+
+DEFAULT_METRIC_FEATURE_SELECTOR_NAMES: dict[MetricId, str] = {
+    "callwatch_stack_distance": "CallwatchStackCounts",
+    "callwatch_call_order_distance": "CallwatchStackSeq",
+    "nsys_structure_distance": "NsysTimeline",
 }
 
 
-def resolve_thread_feature_getter(
+def resolve_thread_feature_selector(
     metric_id: MetricId,
     metric_fn: MetricFunction,
-) -> ThreadFeatureGetter:
-    """Return the per-thread feature getter for `metric_id` / `metric_fn`."""
-    if metric_fn.feature_getter is not None:
-        return metric_fn.feature_getter
+) -> SelectThreadFeature:
+    """Resolve `MetricFunction.feature_selector` to a strict `SelectThreadFeature` callable."""
+    selector = metric_fn.resolved_feature_selector()
+    if selector is not None:
+        if isinstance(selector, str):
+            if selector not in THREAD_FEATURE_SELECTOR_MAP:
+                raise ValueError(
+                    f"metric {metric_id!r}: unknown built-in feature_selector {selector!r}; "
+                    f"expected one of {sorted(BUILTIN_THREAD_FEATURE_SELECTOR_NAMES)}"
+                )
+            return THREAD_FEATURE_SELECTOR_MAP[selector]
+        if callable(selector):
+            return selector
+        raise TypeError(
+            f"metric {metric_id!r}: feature_selector must be a built-in selector name or callable"
+        )
     if metric_id in BUILTIN_THREAD_FEATURE_GETTERS:
         return BUILTIN_THREAD_FEATURE_GETTERS[metric_id]
     raise ValueError(
-        f"metric {metric_id!r} requires an explicit feature_getter on MetricFunction"
+        f"metric {metric_id!r} requires an explicit feature_selector on MetricFunction"
     )
+
+
+resolve_thread_feature_getter = resolve_thread_feature_selector
 
 
 class EvaluatorMethods(Mapping[MetricId, MetricFunction]):
@@ -97,6 +137,18 @@ class EvaluatorMethods(Mapping[MetricId, MetricFunction]):
             raise TypeError(
                 f"metric_fn must be MetricFunction, got {type(metric_fn).__name__}"
             )
+        selector = metric_fn.resolved_feature_selector()
+        if selector is not None:
+            if isinstance(selector, str):
+                if selector not in BUILTIN_THREAD_FEATURE_SELECTOR_NAMES:
+                    raise ValueError(
+                        f"Unknown built-in feature_selector {selector!r}; expected one of "
+                        f"{sorted(BUILTIN_THREAD_FEATURE_SELECTOR_NAMES)}"
+                    )
+            elif not callable(selector):
+                raise TypeError(
+                    "metric_fn.feature_selector must be a built-in selector name or callable"
+                )
         matcher = metric_fn.thread_matcher
         if matcher is not None:
             if isinstance(matcher, str):
@@ -106,7 +158,9 @@ class EvaluatorMethods(Mapping[MetricId, MetricFunction]):
                         f"{sorted(BUILTIN_THREAD_MATCHER_NAMES)}"
                     )
             elif not callable(matcher):
-                raise TypeError("metric_fn.thread_matcher must be built-in name, callable, or None")
+                raise TypeError(
+                    "metric_fn.thread_matcher must be built-in name, callable, or None"
+                )
         calc = metric_fn.calc_metric
         if isinstance(calc, str):
             if calc not in BUILTIN_CALC_METRIC_NAMES:
@@ -116,6 +170,8 @@ class EvaluatorMethods(Mapping[MetricId, MetricFunction]):
                 )
         elif not callable(calc):
             raise TypeError("metric_fn.calc_metric must be a built-in name or callable")
+        if metric_fn.boundary is not None and not isinstance(metric_fn.boundary, MetricBoundary):
+            raise TypeError("metric_fn.boundary must be MetricBoundary or None")
         if not overwrite and metric_id in self._methods:
             raise ValueError(f"Metric {metric_id!r} is already registered")
         self._methods[metric_id] = metric_fn
@@ -141,31 +197,60 @@ def default_evaluator_methods(
     callwatch_order_matcher: ThreadMatcher = None,
     nsys_matcher: ThreadMatcher = None,
 ) -> EvaluatorMethods:
-    """Return an `EvaluatorMethods` registry with the 3 standard formal-spec metrics."""
+    """Return an `EvaluatorMethods` registry matching rev-3318 `EvaluatorMethods` defaults.
+
+    When no override is passed:
+      - `callwatch_stack_distance`:
+        `CallwatchStackCounts` + `MatchThreadByStackSet` + `FeaturewiseGini`
+      - `callwatch_call_order_distance`:
+        `CallwatchStackSeq` + `MatchThreadByStackSeq` + `StructuralDiff`
+      - `nsys_structure_distance`:
+        `NsysTimeline` + `MatchThreadByNsysTimeline` + `StructuralDiff`
+    All three use `MetricBoundary.distance()` (`empty_value=0.0`, `unmatched_value=1.0`).
+    """
     return EvaluatorMethods(
         {
             "callwatch_stack_distance": MetricFunction(
+                feature_selector="CallwatchStackCounts",
                 thread_matcher=(
                     callwatch_stack_matcher
                     if callwatch_stack_matcher is not None
-                    else thread_matcher
+                    else (
+                        thread_matcher
+                        if thread_matcher is not None
+                        else "MatchThreadByStackSet"
+                    )
                 ),
                 calc_metric="FeaturewiseGini",
-                feature_getter=get_callwatch_stack_thread_feature,
+                boundary=MetricBoundary.distance(),
             ),
             "callwatch_call_order_distance": MetricFunction(
+                feature_selector="CallwatchStackSeq",
                 thread_matcher=(
                     callwatch_order_matcher
                     if callwatch_order_matcher is not None
-                    else thread_matcher
+                    else (
+                        thread_matcher
+                        if thread_matcher is not None
+                        else "MatchThreadByStackSeq"
+                    )
                 ),
                 calc_metric="StructuralDiff",
-                feature_getter=get_callwatch_order_thread_feature,
+                boundary=MetricBoundary.distance(),
             ),
             "nsys_structure_distance": MetricFunction(
-                thread_matcher=nsys_matcher if nsys_matcher is not None else thread_matcher,
+                feature_selector="NsysTimeline",
+                thread_matcher=(
+                    nsys_matcher
+                    if nsys_matcher is not None
+                    else (
+                        thread_matcher
+                        if thread_matcher is not None
+                        else "MatchThreadByNsysTimeline"
+                    )
+                ),
                 calc_metric="StructuralDiff",
-                feature_getter=get_nsys_timeline_thread_feature,
+                boundary=MetricBoundary.distance(),
             ),
         }
     )

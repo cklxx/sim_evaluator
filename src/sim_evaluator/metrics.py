@@ -9,6 +9,7 @@ from .rp_expr_adapter import LixinqiRpExprAdapter, RpExprAdapter
 from .types import (
     VALID_METRIC_VALUE_TAGS,
     ComparableFeature,
+    DotOutcome,
     DotResult,
     ElementT,
     MetricStatistics,
@@ -321,6 +322,17 @@ def dot(values: Sequence[MetricValue], weights: Sequence[float]) -> DotResult:
         else:
             raise ValueError(f"Dot ({expected_tag!r}) produced negative result: {result!r}")
     return result
+
+
+def dot_outcome(values: Sequence[MetricValue], weights: Sequence[float]) -> DotOutcome:
+    """`WeightedMetricSum` implementation returning explicit `DotOutcome` (`rev 3331`)."""
+    try:
+        return DotOutcome.ok(dot(values, weights))
+    except Exception as exc:
+        return DotOutcome.err(f"{type(exc).__name__}: {exc}")
+
+
+weighted_metric_sum = dot_outcome
 
 
 METRIC_VALUE_CALC_MAP: dict[str, Callable[..., MetricValue]] = {

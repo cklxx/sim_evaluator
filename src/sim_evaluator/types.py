@@ -59,6 +59,17 @@ BUILTIN_THREAD_MATCHER_NAMES: frozenset[str] = frozenset(
 )
 DEFAULT_THREAD_MATCHER_NAME: BuiltinThreadMatcherName = "MatchThreadByStackSet"
 
+BuiltinThreadFeatureSelectorName = Literal[
+    "CallwatchStackCounts",
+    "CallwatchStackSeq",
+    "NsysTimeline",
+]
+BuiltinFeatureSelectorName = BuiltinThreadFeatureSelectorName
+BUILTIN_THREAD_FEATURE_SELECTOR_NAMES: frozenset[str] = frozenset(
+    {"CallwatchStackCounts", "CallwatchStackSeq", "NsysTimeline"}
+)
+BUILTIN_FEATURE_SELECTORS: frozenset[str] = BUILTIN_THREAD_FEATURE_SELECTOR_NAMES
+
 ThreadwiseComparableCaseTag = Literal[
     "gt_and_sim",
     "ground_truths",
@@ -1252,17 +1263,125 @@ CustomMatcher = Callable[[MultiRun[AIInfraExecResult]], MatchedThreadMatrix]
 ThreadMatcher = BuiltinThreadMatcherName | CustomMatcher | None
 CustomMetric = Callable[[Sequence[ComparableFeature]], MetricValue]
 CalcMetric = BuiltinCalcMetricName | CustomMetric
+SelectThreadFeature = Callable[[AIInfraExecResult, ThreadId], ComparableFeature]
+ThreadFeatureSelector = BuiltinFeatureSelectorName | SelectThreadFeature
 ThreadFeatureGetter = Callable[[AIInfraExecResult, ThreadId], ComparableFeature | None]
 
 
 @dataclass(frozen=True)
+class MetricBoundary:
+    """Pre-fixed output tag, empty-thread fallback, and unmatched-thread penalty (`rev 3331`)."""
+
+    empty_value: MetricValue
+    unmatched_value: MetricValue | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.empty_value, MetricValue):
+            raise TypeError(
+                f"MetricBoundary.empty_value must be MetricValue, "
+                f"got {type(self.empty_value).__name__}"
+            )
+        if self.unmatched_value is not None:
+            if not isinstance(self.unmatched_value, MetricValue):
+                raise TypeError(
+                    f"MetricBoundary.unmatched_value must be MetricValue or None, "
+                    f"got {type(self.unmatched_value).__name__}"
+                )
+            if self.unmatched_value.tag != self.empty_value.tag:
+                raise ValueError(
+                    f"MetricBoundary unmatched_value tag {self.unmatched_value.tag!r} "
+                    f"must match empty_value tag {self.empty_value.tag!r}"
+                )
+            if self.unmatched_value.unit != self.empty_value.unit:
+                raise ValueError(
+                    f"MetricBoundary unmatched_value unit {self.unmatched_value.unit!r} "
+                    f"must match empty_value unit {self.empty_value.unit!r}"
+                )
+
+    @classmethod
+    def distance(cls, *, unit: str | None = None) -> MetricBoundary:
+        return cls(
+            empty_value=MetricValue(tag="distance", value=0.0, unit=unit),
+            unmatched_value=MetricValue(tag="distance", value=1.0, unit=unit),
+        )
+
+    @classmethod
+    def similarity(cls, *, unit: str | None = None) -> MetricBoundary:
+        return cls(
+            empty_value=MetricValue(tag="similarity", value=1.0, unit=unit),
+            unmatched_value=MetricValue(tag="similarity", value=0.0, unit=unit),
+        )
+
+    @classmethod
+    def unbounded(
+        cls,
+        empty_value: MetricValue,
+        unmatched_value: MetricValue | None = None,
+    ) -> MetricBoundary:
+        return cls(empty_value=empty_value, unmatched_value=unmatched_value)
+
+
+@dataclass(frozen=True)
 class MetricFunction:
-    """Thread matching configuration and thread-level metric rule for a single metric."""
+    """Complete per-metric evaluation contract (`rev 3331`): selector, matcher, calc, boundary."""
 
     thread_matcher: ThreadMatcher = None
     calc_metric: CalcMetric = "FeaturewiseGini"
+    feature_selector: ThreadFeatureSelector | None = None
+    boundary: MetricBoundary | None = None
     feature_getter: ThreadFeatureGetter | None = None
     missing_thread_value: MetricValue | None = None
+
+    def resolved_feature_selector(self) -> ThreadFeatureSelector | None:
+        """Return explicit `feature_selector`, or wrap legacy `feature_getter` strictly."""
+        if self.feature_selector is not None:
+            return self.feature_selector
+        getter = self.feature_getter
+        if getter is None:
+            return None
+
+        def _strict_selector(run: AIInfraExecResult, tid: ThreadId) -> ComparableFeature:
+            feat = getter(run, tid)
+            if feat is None:
+                raise ValueError(
+                    f"feature_getter returned None for thread {tid!r} "
+                    "(source absence is a contract error, not an unmatched nil thread)"
+                )
+            return feat
+
+        return _strict_selector
+
+    def resolved_boundary(self) -> MetricBoundary | None:
+        """Return explicit `boundary`, or infer built-in distance/legacy boundary.
+
+        Unbounded scalar (`ScalarStddev`, `ScalarCV`) and custom `calc_metric`
+        must provide an explicit `MetricBoundary` (or legacy `missing_thread_value`)
+        so output `tag` and `unit` are fixed prior to evaluation.
+        """
+        if self.boundary is not None:
+            return self.boundary
+        if self.missing_thread_value is not None:
+            mv = self.missing_thread_value
+            if mv.tag == "distance":
+                return MetricBoundary(
+                    empty_value=MetricValue(tag="distance", value=0.0, unit=mv.unit),
+                    unmatched_value=mv,
+                )
+            if mv.tag == "similarity":
+                return MetricBoundary(
+                    empty_value=MetricValue(tag="similarity", value=1.0, unit=mv.unit),
+                    unmatched_value=mv,
+                )
+            return MetricBoundary(
+                empty_value=MetricValue(tag=mv.tag, value=0.0, unit=mv.unit),
+                unmatched_value=mv,
+            )
+        if isinstance(self.calc_metric, str) and self.calc_metric in (
+            "FeaturewiseGini",
+            "StructuralDiff",
+        ):
+            return MetricBoundary.distance()
+        return None
 
 
 @dataclass(frozen=True)
@@ -1349,6 +1468,85 @@ class TotalScoreSamples:
 
 
 @dataclass(frozen=True)
+class DotOutcome:
+    """Weighted-sum outcome `Oneof`: `ok DotResult` or `error str` (`rev 3331`)."""
+
+    tag: Literal["ok", "error"]
+    value: DotResult | None = None
+    error: str | None = None
+
+    @classmethod
+    def ok(cls, value: DotResult) -> DotOutcome:
+        return cls(tag="ok", value=float(value), error=None)
+
+    @classmethod
+    def err(cls, message: str) -> DotOutcome:
+        return cls(tag="error", value=None, error=message)
+
+    @property
+    def is_ok(self) -> bool:
+        return self.tag == "ok" and self.value is not None
+
+
+WeightedMetricSum = Callable[[Sequence[MetricValue], Sequence[float]], DotOutcome]
+
+
+@dataclass(frozen=True)
+class MetricComputation:
+    """Completed single-metric computation before cross-metric `Dot` aggregation (`rev 3331`)."""
+
+    metric_id: MetricId
+    ground_truth_value: MetricValue
+    simulated_value: MetricValue
+    comparison_runs: tuple[MetricRunSample, ...]
+    comparison_statistics: MetricStatistics
+    matched_threads: MatchedThreadMatrix
+    ground_truth_thread_values: tuple[MetricValue | None, ...]
+    simulated_thread_values: tuple[MetricValue | None, ...]
+    ground_truth_scalar_mean: float | None = None
+    simulated_scalar_mean: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric_id": self.metric_id,
+            "ground_truth_value": self.ground_truth_value.to_dict(),
+            "simulated_value": self.simulated_value.to_dict(),
+            "comparison_runs": [r.to_dict() for r in self.comparison_runs],
+            "comparison_statistics": self.comparison_statistics.to_dict(),
+            "ground_truth_scalar_mean": self.ground_truth_scalar_mean,
+            "simulated_scalar_mean": self.simulated_scalar_mean,
+            "matched_threads": self.matched_threads.to_dict(),
+            "ground_truth_thread_values": [
+                v.to_dict() if v is not None else None for v in self.ground_truth_thread_values
+            ],
+            "simulated_thread_values": [
+                v.to_dict() if v is not None else None for v in self.simulated_thread_values
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class MetricComputationOutcome:
+    """Per-metric outcome `Oneof`: `ok MetricComputation` or `error str` (`rev 3331`)."""
+
+    tag: Literal["ok", "error"]
+    computation: MetricComputation | None = None
+    error: str | None = None
+
+    @classmethod
+    def ok(cls, computation: MetricComputation) -> MetricComputationOutcome:
+        return cls(tag="ok", computation=computation, error=None)
+
+    @classmethod
+    def err(cls, message: str) -> MetricComputationOutcome:
+        return cls(tag="error", computation=None, error=message)
+
+    @property
+    def is_ok(self) -> bool:
+        return self.tag == "ok" and self.computation is not None
+
+
+@dataclass(frozen=True)
 class MetricEvaluation:
     """All intra-group, per-thread, matched-thread, and comparison outputs for one metric."""
 
@@ -1365,6 +1563,31 @@ class MetricEvaluation:
     simulated_thread_values: tuple[MetricValue | None, ...]
     ground_truth_scalar_mean: float | None = None
     simulated_scalar_mean: float | None = None
+
+    @classmethod
+    def from_computation(
+        cls,
+        comp: MetricComputation,
+        *,
+        ground_truth_total_score: DotResult,
+        simulated_total_score: DotResult,
+        comparison_total_scores: TotalScoreSamples,
+    ) -> MetricEvaluation:
+        return cls(
+            metric_id=comp.metric_id,
+            ground_truth_value=comp.ground_truth_value,
+            simulated_value=comp.simulated_value,
+            comparison_runs=comp.comparison_runs,
+            comparison_statistics=comp.comparison_statistics,
+            ground_truth_total_score=ground_truth_total_score,
+            simulated_total_score=simulated_total_score,
+            comparison_total_scores=comparison_total_scores,
+            matched_threads=comp.matched_threads,
+            ground_truth_thread_values=comp.ground_truth_thread_values,
+            simulated_thread_values=comp.simulated_thread_values,
+            ground_truth_scalar_mean=comp.ground_truth_scalar_mean,
+            simulated_scalar_mean=comp.simulated_scalar_mean,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

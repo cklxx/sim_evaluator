@@ -34,7 +34,7 @@ sim-evaluator from-dir ./eval_bundle \
   --output ./eval_bundle/report.md
 ```
 
-- 默认匹配器为 `MatchThreadByStackSet`；需要按 `nsys` 线程时间线独立对齐时可传 `--nsys-matcher MatchThreadByNsysTimeline`。
+- 三项内置指标默认各自匹配其同源特征（`MatchThreadByStackSet` / `MatchThreadByStackSeq` / `MatchThreadByNsysTimeline`），可通过 `--thread-matcher` 或 `--nsys-matcher` 显式覆盖。
 - 导出的 `request.json` 已包含完整的 `thread_id2stack_sets` 与 `row2timeline_data`，可直接跨机运行 `sim-evaluator request.json --format markdown`。
 
 ## 3. 采集铁律（协同 `metaops`）

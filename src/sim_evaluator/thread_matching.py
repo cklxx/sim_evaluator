@@ -25,6 +25,7 @@ from .types import (
     ThreadId,
     ThreadwiseComparableCase,
     TwoGroupRunPairMatches,
+    ValidationResult,
     is_valid_thread_id,
 )
 
@@ -740,6 +741,18 @@ def validate_matched_thread_matrix(
             "thread_id_matrix merged columns do not match center_thread_pairs: "
             f"missing {sorted(center_pair_set - observed_merged_pairs)}"
         )
+
+
+def validate_matched_threads(
+    result: MultiRun[AIInfraExecResult],
+    matrix: MatchedThreadMatrix,
+) -> ValidationResult:
+    """Validate a generated `MatchedThreadMatrix` returning `ValidationResult` (`rev 3331`)."""
+    try:
+        validate_matched_thread_matrix(matrix, result)
+    except Exception as exc:
+        return ValidationResult.err(f"{type(exc).__name__}: {exc}")
+    return ValidationResult.ok()
 
 
 THREAD_MATCHER_MAP: dict[str, CustomMatcher] = {

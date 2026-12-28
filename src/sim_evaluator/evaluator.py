@@ -1,27 +1,26 @@
-"""Top-level thread-aligned evaluation engine (`EvaluateGeneralMetrics`)."""
+"""Top-level thread-aligned evaluation engine (`EvaluateGeneralMetrics`, rev 3318)."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 
 from .metrics import (
-    dot,
     featurewise_gini,
     scalar_cv,
     scalar_mean,
     scalar_stddev,
     structural_diff,
     summarize_metric_values,
+    weighted_metric_sum,
 )
-from .registry import resolve_thread_feature_getter
+from .registry import resolve_thread_feature_selector
 from .rp_expr_adapter import RpExprAdapter
 from .thread_matching import (
     match_thread_by_nsys_timeline,
     match_thread_by_stack_seq,
     match_thread_by_stack_set,
-    validate_matched_thread_matrix,
+    validate_matched_threads,
 )
 from .types import (
     DEFAULT_THREAD_MATCHER_NAME,
@@ -32,35 +31,24 @@ from .types import (
     EvaluationReport,
     EvaluatorSpec,
     MatchedThreadMatrix,
+    MetricBoundary,
+    MetricComputation,
+    MetricComputationOutcome,
     MetricEvaluation,
     MetricFunction,
     MetricId,
     MetricRunSample,
-    MetricStatistics,
     MetricValue,
     MultiRun,
     MultiSetFeature,
+    SelectThreadFeature,
     SeqFeature,
-    ThreadFeatureGetter,
     ThreadId,
     ThreadMatcher,
     TotalScoreSamples,
+    WeightedMetricSum,
 )
 from .validation import validate_evaluation_inputs
-
-
-@dataclass(frozen=True)
-class _PerMetricIntermediate:
-    metric_id: MetricId
-    ground_truth_value: MetricValue
-    simulated_value: MetricValue
-    comparison_runs: tuple[MetricRunSample, ...]
-    comparison_statistics: MetricStatistics
-    matched_threads: MatchedThreadMatrix
-    ground_truth_thread_values: tuple[MetricValue | None, ...]
-    simulated_thread_values: tuple[MetricValue | None, ...]
-    ground_truth_scalar_mean: float | None
-    simulated_scalar_mean: float | None
 
 
 def _validate_feature_list(
@@ -204,73 +192,21 @@ def _resolve_matched_threads(
     else:
         matrix = matcher(result)
 
-    validate_matched_thread_matrix(matrix, result)
+    validation = validate_matched_threads(result, matrix)
+    if not validation.is_ok:
+        raise ValueError(validation.error or "MatchedThreadMatrix validation failed")
     return matrix
-
-
-def _infer_known_metric_tag(metric_fn: MetricFunction) -> tuple[str | None, str | None]:
-    """Return `(tag, unit)` known a priori before evaluating any complete thread column."""
-    if metric_fn.missing_thread_value is not None:
-        return metric_fn.missing_thread_value.tag, metric_fn.missing_thread_value.unit
-    calc = metric_fn.calc_metric
-    if isinstance(calc, str):
-        if calc in ("FeaturewiseGini", "StructuralDiff"):
-            return "distance", None
-        if calc == "ScalarCV":
-            return "smaller_is_better", None
-        if calc == "ScalarStddev":
-            return "smaller_is_better", None
-    return None, None
-
-
-def _resolve_missing_penalty(
-    metric_id: MetricId,
-    metric_fn: MetricFunction,
-    *,
-    observed_tag: str | None,
-    observed_unit: str | None,
-) -> MetricValue:
-    """Resolve the penalty `MetricValue` for a partially missing thread column."""
-    if metric_fn.missing_thread_value is not None:
-        mv = metric_fn.missing_thread_value
-        if observed_tag is not None and (mv.tag != observed_tag or mv.unit != observed_unit):
-            raise ValueError(
-                f"metric {metric_id!r}: missing_thread_value ({mv.tag!r}, {mv.unit!r}) "
-                f"mismatches metric ({observed_tag!r}, {observed_unit!r})"
-            )
-        return mv
-
-    tag = observed_tag
-    if tag is None and isinstance(metric_fn.calc_metric, str):
-        if metric_fn.calc_metric in ("FeaturewiseGini", "StructuralDiff"):
-            tag = "distance"
-        elif metric_fn.calc_metric in ("ScalarStddev", "ScalarCV"):
-            tag = "smaller_is_better"
-
-    if tag == "distance":
-        return MetricValue.distance(1.0)
-    if tag == "similarity":
-        return MetricValue.similarity(0.0)
-    if tag in ("bigger_is_better", "smaller_is_better"):
-        raise ValueError(
-            f"metric {metric_id!r}: missing thread encountered for {tag!r} metric "
-            "without a predefined missing_thread_value"
-        )
-    raise ValueError(
-        f"metric {metric_id!r}: cannot determine missing-thread score because no complete "
-        "thread column established a bounded tag and no missing_thread_value was provided"
-    )
 
 
 def _extract_group_feature_matrix(
     runs: Sequence[AIInfraExecResult],
     tid_rows: Sequence[tuple[ThreadId | None, ...]],
-    getter: ThreadFeatureGetter,
+    selector: SelectThreadFeature,
     *,
     metric_id: MetricId,
     group_name: str,
 ) -> tuple[list[list[ComparableFeature | None]], str | None]:
-    """Return `col -> [feat_run_0, ..., feat_run_{N-1}]` plus observed feature branch tag."""
+    """Return `col -> [feat_run_0, ..., feat_run_{N-1}]`; `None` comes ONLY from matrix `nil`."""
     n = len(runs)
     k = len(tid_rows[0]) if n > 0 else 0
     cols: list[list[ComparableFeature | None]] = []
@@ -283,293 +219,409 @@ def _extract_group_feature_matrix(
             if tid is None:
                 col_feats.append(None)
                 continue
-            feat = getter(runs[r], tid)
-            if feat is not None:
-                if not isinstance(feat, ComparableFeature):
-                    raise TypeError(
-                        f"metric {metric_id!r} {group_name}[{r}] col {c}: "
-                        f"expected ComparableFeature or None, got {type(feat).__name__}"
-                    )
-                if observed_branch is None:
-                    observed_branch = feat.tag
-                elif feat.tag != observed_branch:
-                    raise ValueError(
-                        f"metric {metric_id!r} {group_name}[{r}] col {c}: "
-                        f"inconsistent feature branch {feat.tag!r} vs {observed_branch!r}"
-                    )
+            feat = selector(runs[r], tid)
+            if feat is None:
+                raise ValueError(
+                    f"metric {metric_id!r} {group_name}[{r}] col {c} thread {tid!r}: "
+                    "feature_selector returned None (source absence is a contract error, "
+                    "not an unmatched nil thread)"
+                )
+            if not isinstance(feat, ComparableFeature):
+                raise TypeError(
+                    f"metric {metric_id!r} {group_name}[{r}] col {c}: "
+                    f"expected ComparableFeature, got {type(feat).__name__}"
+                )
+            if observed_branch is None:
+                observed_branch = feat.tag
+            elif feat.tag != observed_branch:
+                raise ValueError(
+                    f"metric {metric_id!r} {group_name}[{r}] col {c}: "
+                    f"inconsistent feature branch {feat.tag!r} vs {observed_branch!r}"
+                )
             col_feats.append(feat)
         cols.append(col_feats)
 
     return cols, observed_branch
 
 
-def _evaluate_single_metric(
-    *,
-    metric_id: MetricId,
-    metric_fn: MetricFunction,
+def evaluate_metric(
     result: MultiRun[AIInfraExecResult],
-    matcher_cache: dict[str, MatchedThreadMatrix],
-    rp_expr_adapter: RpExprAdapter | None,
-) -> _PerMetricIntermediate:
-    n = len(result.simulated)
-    matched = _resolve_matched_threads(
-        metric_fn.thread_matcher,
-        result,
-        cache=matcher_cache,
-        rp_expr_adapter=rp_expr_adapter,
-    )
-    k = matched.num_columns
-    getter = resolve_thread_feature_getter(metric_id, metric_fn)
-
-    gt_cols, gt_branch = _extract_group_feature_matrix(
-        result.ground_truth,
-        matched.thread_id_matrix.ground_truth,
-        getter,
-        metric_id=metric_id,
-        group_name="ground_truth",
-    )
-    sim_cols, sim_branch = _extract_group_feature_matrix(
-        result.simulated,
-        matched.thread_id_matrix.simulated,
-        getter,
-        metric_id=metric_id,
-        group_name="simulated",
-    )
-    if gt_branch is not None and sim_branch is not None and gt_branch != sim_branch:
-        raise ValueError(
-            f"metric {metric_id!r}: feature branch mismatch between ground_truth "
-            f"({gt_branch!r}) and simulated ({sim_branch!r})"
+    metric_id: MetricId,
+    method: MetricFunction,
+    *,
+    matcher_cache: dict[str, MatchedThreadMatrix] | None = None,
+    rp_expr_adapter: RpExprAdapter | None = None,
+) -> MetricComputationOutcome:
+    """Match threads and compute a single metric without total scores (`EvaluateMetric`)."""
+    if not isinstance(method, MetricFunction):
+        return MetricComputationOutcome.err(
+            f"metric {metric_id!r}: method must be MetricFunction, got {type(method).__name__}"
         )
-    feature_branch = gt_branch or sim_branch
-    is_scalar_metric = feature_branch in ("int_feature", "float_feature")
+    if method.boundary is not None and not isinstance(method.boundary, MetricBoundary):
+        return MetricComputationOutcome.err(
+            f"metric {metric_id!r}: method.boundary must be MetricBoundary, "
+            f"got {type(method.boundary).__name__}"
+        )
+    boundary = method.resolved_boundary()
+    if boundary is None:
+        return MetricComputationOutcome.err(
+            f"metric {metric_id!r}: method.boundary must be an explicit MetricBoundary"
+        )
+    expected_tag = boundary.empty_value.tag
+    expected_unit = boundary.empty_value.unit
+    cache = matcher_cache if matcher_cache is not None else {}
 
-    # Track consistent MetricValue (tag, unit) across all complete calculations
-    known_tag, known_unit = _infer_known_metric_tag(metric_fn)
-    observed_tag: str | None = known_tag
-    observed_unit: str | None = known_unit
-    has_observed_unit: bool = metric_fn.missing_thread_value is not None or (
-        isinstance(metric_fn.calc_metric, str)
-        and metric_fn.calc_metric in ("FeaturewiseGini", "StructuralDiff", "ScalarCV")
-    )
-
-    def _record_value(val: MetricValue, *, where: str) -> MetricValue:
-        nonlocal observed_tag, observed_unit, has_observed_unit
-        if observed_tag is None:
-            observed_tag = val.tag
-            observed_unit = val.unit
-            has_observed_unit = True
-        else:
-            if val.tag != observed_tag:
-                raise ValueError(
-                    f"metric {metric_id!r} ({where}): inconsistent MetricValue tag "
-                    f"{val.tag!r} vs {observed_tag!r}"
-                )
-            if not has_observed_unit:
-                observed_unit = val.unit
-                has_observed_unit = True
-            elif val.unit != observed_unit:
-                raise ValueError(
-                    f"metric {metric_id!r} ({where}): inconsistent MetricValue unit "
-                    f"{val.unit!r} vs {observed_unit!r}"
-                )
+    def _check_boundary_compat(val: MetricValue, *, where: str) -> MetricValue:
+        if val.tag != expected_tag:
+            raise ValueError(
+                f"metric {metric_id!r} ({where}): MetricValue tag {val.tag!r} "
+                f"mismatches boundary.empty_value tag {expected_tag!r}"
+            )
+        if val.unit != expected_unit:
+            raise ValueError(
+                f"metric {metric_id!r} ({where}): MetricValue unit {val.unit!r} "
+                f"mismatches boundary.empty_value unit {expected_unit!r}"
+            )
         return val
 
-    # Pass 1: Evaluate all complete thread columns first so tag & unit are established
-    gt_complete_vals: dict[int, MetricValue] = {}
-    gt_incomplete_cols: set[int] = set()
-    gt_col_scalar_means: list[float] = []
-    for c in range(k):
-        feats = gt_cols[c]
-        if all(f is None for f in feats):
-            continue
-        if all(f is not None for f in feats):
-            clean = [f for f in feats if f is not None]
-            val = _invoke_calc_metric(
-                metric_fn.calc_metric,
-                clean,
-                context=f"metric {metric_id!r} ground_truth col {c}",
-                rp_expr_adapter=rp_expr_adapter,
+    def _require_unmatched(where: str) -> MetricValue:
+        if boundary.unmatched_value is None:
+            raise ValueError(
+                f"metric {metric_id!r} ({where}): missing thread encountered with "
+                "boundary.unmatched_value=None (missing_thread_value refused by contract)"
             )
-            gt_complete_vals[c] = _record_value(val, where=f"ground_truth col {c}")
-            if is_scalar_metric:
-                gt_col_scalar_means.append(scalar_mean(clean).value)
-        else:
-            gt_incomplete_cols.add(c)
+        return boundary.unmatched_value
 
-    sim_complete_vals: dict[int, MetricValue] = {}
-    sim_incomplete_cols: set[int] = set()
-    sim_col_scalar_means: list[float] = []
-    for c in range(k):
-        feats = sim_cols[c]
-        if all(f is None for f in feats):
-            continue
-        if all(f is not None for f in feats):
-            clean = [f for f in feats if f is not None]
-            val = _invoke_calc_metric(
-                metric_fn.calc_metric,
-                clean,
-                context=f"metric {metric_id!r} simulated col {c}",
-                rp_expr_adapter=rp_expr_adapter,
+    try:
+        n = len(result.simulated)
+        if len(result.ground_truth) != n or n < 2:
+            raise ValueError(
+                f"metric {metric_id!r}: MultiRun requires equal group sizes N >= 2, "
+                f"got {len(result.ground_truth)} and {n}"
             )
-            sim_complete_vals[c] = _record_value(val, where=f"simulated col {c}")
-            if is_scalar_metric:
-                sim_col_scalar_means.append(scalar_mean(clean).value)
-        else:
-            sim_incomplete_cols.add(c)
 
-    pair_complete_vals: dict[tuple[int, int, int], MetricValue] = {}
-    pair_incomplete_keys: set[tuple[int, int, int]] = set()
-    for sim_idx in range(n):
-        for gt_idx in range(n):
-            for c in range(k):
-                gf = gt_cols[c][gt_idx]
-                sf = sim_cols[c][sim_idx]
-                if gf is None and sf is None:
-                    continue
-                if gf is not None and sf is not None:
-                    val = _invoke_calc_metric(
-                        metric_fn.calc_metric,
-                        (gf, sf),
-                        context=f"metric {metric_id!r} sim[{sim_idx}] vs gt[{gt_idx}] col {c}",
+        matched = _resolve_matched_threads(
+            method.thread_matcher,
+            result,
+            cache=cache,
+            rp_expr_adapter=rp_expr_adapter,
+        )
+        k = matched.num_columns
+        selector = resolve_thread_feature_selector(metric_id, method)
+
+        gt_cols, gt_branch = _extract_group_feature_matrix(
+            result.ground_truth,
+            matched.thread_id_matrix.ground_truth,
+            selector,
+            metric_id=metric_id,
+            group_name="ground_truth",
+        )
+        sim_cols, sim_branch = _extract_group_feature_matrix(
+            result.simulated,
+            matched.thread_id_matrix.simulated,
+            selector,
+            metric_id=metric_id,
+            group_name="simulated",
+        )
+        if gt_branch is not None and sim_branch is not None and gt_branch != sim_branch:
+            raise ValueError(
+                f"metric {metric_id!r}: feature branch mismatch between ground_truth "
+                f"({gt_branch!r}) and simulated ({sim_branch!r})"
+            )
+        feature_branch = gt_branch or sim_branch
+        is_scalar_metric = feature_branch in ("int_feature", "float_feature")
+
+        # Ground-truth intra-group per-column evaluation
+        gt_thread_vals: list[MetricValue | None] = []
+        gt_active_vals: list[MetricValue] = []
+        gt_col_scalar_means: list[float] = []
+        gt_has_incomplete = False
+        for c in range(k):
+            feats = gt_cols[c]
+            if all(f is None for f in feats):
+                gt_thread_vals.append(None)
+                continue
+            if all(f is not None for f in feats):
+                clean = [f for f in feats if f is not None]
+                val = _check_boundary_compat(
+                    _invoke_calc_metric(
+                        method.calc_metric,
+                        clean,
+                        context=f"metric {metric_id!r} ground_truth col {c}",
                         rp_expr_adapter=rp_expr_adapter,
-                    )
-                    pair_complete_vals[(sim_idx, gt_idx, c)] = _record_value(
-                        val, where=f"sim[{sim_idx}] vs gt[{gt_idx}] col {c}"
-                    )
-                else:
-                    pair_incomplete_keys.add((sim_idx, gt_idx, c))
+                    ),
+                    where=f"ground_truth col {c}",
+                )
+                gt_thread_vals.append(val)
+                gt_active_vals.append(val)
+                if is_scalar_metric:
+                    gt_col_scalar_means.append(scalar_mean(clean).value)
+            else:
+                gt_has_incomplete = True
+                penalty = _require_unmatched(f"ground_truth col {c}")
+                gt_thread_vals.append(penalty)
+                gt_active_vals.append(penalty)
 
-    # Resolve missing-thread penalty if ANY incomplete column exists anywhere
-    missing_penalty: MetricValue | None = None
-    if gt_incomplete_cols or sim_incomplete_cols or pair_incomplete_keys:
-        missing_penalty = _resolve_missing_penalty(
-            metric_id,
-            metric_fn,
-            observed_tag=observed_tag,
-            observed_unit=observed_unit if has_observed_unit else None,
+        gt_value = (
+            summarize_metric_values(gt_active_vals).mean
+            if gt_active_vals
+            else boundary.empty_value
         )
-        _record_value(missing_penalty, where="missing_thread_penalty")
-
-    def _zero_threads_default(where: str) -> MetricValue:
-        if observed_tag == "distance" or (
-            isinstance(metric_fn.calc_metric, str)
-            and metric_fn.calc_metric in ("FeaturewiseGini", "StructuralDiff")
-        ):
-            return _record_value(MetricValue.distance(0.0), where=where)
-        raise ValueError(
-            f"metric {metric_id!r} ({where}): no active thread columns available "
-            f"for non-distance metric"
+        gt_scalar_mean: float | None = (
+            math.fsum(gt_col_scalar_means) / len(gt_col_scalar_means)
+            if (is_scalar_metric and gt_col_scalar_means and not gt_has_incomplete)
+            else None
         )
 
-    # Assemble ground_truth thread values and group mean
-    gt_thread_vals: list[MetricValue | None] = []
-    gt_active_vals: list[MetricValue] = []
-    for c in range(k):
-        if c in gt_complete_vals:
-            v = gt_complete_vals[c]
-            gt_thread_vals.append(v)
-            gt_active_vals.append(v)
-        elif c in gt_incomplete_cols:
-            assert missing_penalty is not None
-            gt_thread_vals.append(missing_penalty)
-            gt_active_vals.append(missing_penalty)
-        else:
-            gt_thread_vals.append(None)
+        # Simulated intra-group per-column evaluation
+        sim_thread_vals: list[MetricValue | None] = []
+        sim_active_vals: list[MetricValue] = []
+        sim_col_scalar_means: list[float] = []
+        sim_has_incomplete = False
+        for c in range(k):
+            feats = sim_cols[c]
+            if all(f is None for f in feats):
+                sim_thread_vals.append(None)
+                continue
+            if all(f is not None for f in feats):
+                clean = [f for f in feats if f is not None]
+                val = _check_boundary_compat(
+                    _invoke_calc_metric(
+                        method.calc_metric,
+                        clean,
+                        context=f"metric {metric_id!r} simulated col {c}",
+                        rp_expr_adapter=rp_expr_adapter,
+                    ),
+                    where=f"simulated col {c}",
+                )
+                sim_thread_vals.append(val)
+                sim_active_vals.append(val)
+                if is_scalar_metric:
+                    sim_col_scalar_means.append(scalar_mean(clean).value)
+            else:
+                sim_has_incomplete = True
+                penalty = _require_unmatched(f"simulated col {c}")
+                sim_thread_vals.append(penalty)
+                sim_active_vals.append(penalty)
 
-    gt_value = (
-        summarize_metric_values(gt_active_vals).mean
-        if gt_active_vals
-        else _zero_threads_default("ground_truth")
-    )
-    gt_scalar_mean: float | None = (
-        math.fsum(gt_col_scalar_means) / len(gt_col_scalar_means)
-        if (is_scalar_metric and gt_col_scalar_means and not gt_incomplete_cols)
-        else None
-    )
+        sim_value = (
+            summarize_metric_values(sim_active_vals).mean
+            if sim_active_vals
+            else boundary.empty_value
+        )
+        sim_scalar_mean: float | None = (
+            math.fsum(sim_col_scalar_means) / len(sim_col_scalar_means)
+            if (is_scalar_metric and sim_col_scalar_means and not sim_has_incomplete)
+            else None
+        )
 
-    # Assemble simulated thread values and group mean
-    sim_thread_vals: list[MetricValue | None] = []
-    sim_active_vals: list[MetricValue] = []
-    for c in range(k):
-        if c in sim_complete_vals:
-            v = sim_complete_vals[c]
-            sim_thread_vals.append(v)
-            sim_active_vals.append(v)
-        elif c in sim_incomplete_cols:
-            assert missing_penalty is not None
-            sim_thread_vals.append(missing_penalty)
-            sim_active_vals.append(missing_penalty)
-        else:
-            sim_thread_vals.append(None)
+        # N comparison runs: average threads per GT reference FIRST, then select best GT run
+        comparison_runs: list[MetricRunSample] = []
+        for sim_idx in range(n):
+            candidates: list[MetricValue] = []
+            cand_thread_rows: list[tuple[MetricValue | None, ...]] = []
+            for gt_idx in range(n):
+                row_vals: list[MetricValue | None] = []
+                active_row_vals: list[MetricValue] = []
+                for c in range(k):
+                    gf = gt_cols[c][gt_idx]
+                    sf = sim_cols[c][sim_idx]
+                    if gf is None and sf is None:
+                        row_vals.append(None)
+                        continue
+                    if gf is not None and sf is not None:
+                        val = _check_boundary_compat(
+                            _invoke_calc_metric(
+                                method.calc_metric,
+                                (gf, sf),
+                                context=(
+                                    f"metric {metric_id!r} sim[{sim_idx}] vs gt[{gt_idx}] col {c}"
+                                ),
+                                rp_expr_adapter=rp_expr_adapter,
+                            ),
+                            where=f"sim[{sim_idx}] vs gt[{gt_idx}] col {c}",
+                        )
+                        row_vals.append(val)
+                        active_row_vals.append(val)
+                    else:
+                        penalty = _require_unmatched(f"sim[{sim_idx}] vs gt[{gt_idx}] col {c}")
+                        row_vals.append(penalty)
+                        active_row_vals.append(penalty)
+                cand_thread_rows.append(tuple(row_vals))
+                cand_val = (
+                    summarize_metric_values(active_row_vals).mean
+                    if active_row_vals
+                    else boundary.empty_value
+                )
+                candidates.append(cand_val)
 
-    sim_value = (
-        summarize_metric_values(sim_active_vals).mean
-        if sim_active_vals
-        else _zero_threads_default("simulated")
-    )
-    sim_scalar_mean: float | None = (
-        math.fsum(sim_col_scalar_means) / len(sim_col_scalar_means)
-        if (is_scalar_metric and sim_col_scalar_means and not sim_incomplete_cols)
-        else None
-    )
-
-    # Assemble N comparison runs: per-reference thread average FIRST, then select best GT run
-    comparison_runs: list[MetricRunSample] = []
-    for sim_idx in range(n):
-        candidates: list[MetricValue] = []
-        cand_thread_rows: list[tuple[MetricValue | None, ...]] = []
-        for gt_idx in range(n):
-            row_vals: list[MetricValue | None] = []
-            active_row_vals: list[MetricValue] = []
-            for c in range(k):
-                key = (sim_idx, gt_idx, c)
-                if key in pair_complete_vals:
-                    v = pair_complete_vals[key]
-                    row_vals.append(v)
-                    active_row_vals.append(v)
-                elif key in pair_incomplete_keys:
-                    assert missing_penalty is not None
-                    row_vals.append(missing_penalty)
-                    active_row_vals.append(missing_penalty)
-                else:
-                    row_vals.append(None)
-            cand_thread_rows.append(tuple(row_vals))
-            cand_val = (
-                summarize_metric_values(active_row_vals).mean
-                if active_row_vals
-                else _zero_threads_default(f"sim[{sim_idx}] vs gt[{gt_idx}]")
+            best_gt_idx, best_value = _select_best_candidate(candidates)
+            comparison_runs.append(
+                MetricRunSample(
+                    simulated_index=sim_idx,
+                    ground_truth_index=best_gt_idx,
+                    candidates=tuple(candidates),
+                    best_value=best_value,
+                    candidate_thread_values=tuple(cand_thread_rows),
+                )
             )
-            candidates.append(cand_val)
 
-        best_gt_idx, best_value = _select_best_candidate(candidates)
-        comparison_runs.append(
-            MetricRunSample(
-                simulated_index=sim_idx,
-                ground_truth_index=best_gt_idx,
-                candidates=tuple(candidates),
-                best_value=best_value,
-                candidate_thread_values=tuple(cand_thread_rows),
+        comparison_stats = summarize_metric_values([run.best_value for run in comparison_runs])
+        if comparison_stats.count != n:
+            raise RuntimeError(
+                f"metric {metric_id!r}: comparison_statistics count "
+                f"{comparison_stats.count} != {n}"
+            )
+
+        return MetricComputationOutcome.ok(
+            MetricComputation(
+                metric_id=metric_id,
+                ground_truth_value=gt_value,
+                simulated_value=sim_value,
+                comparison_runs=tuple(comparison_runs),
+                comparison_statistics=comparison_stats,
+                matched_threads=matched,
+                ground_truth_thread_values=tuple(gt_thread_vals),
+                simulated_thread_values=tuple(sim_thread_vals),
+                ground_truth_scalar_mean=gt_scalar_mean,
+                simulated_scalar_mean=sim_scalar_mean,
             )
         )
+    except Exception as exc:
+        return MetricComputationOutcome.err(f"{type(exc).__name__}: {exc}")
 
-    comparison_stats = summarize_metric_values([run.best_value for run in comparison_runs])
-    if comparison_stats.count != n:
-        raise RuntimeError(
-            f"metric {metric_id!r}: comparison_statistics count {comparison_stats.count} != {n}"
+
+def build_evaluation_report(
+    spec: EvaluatorSpec,
+    metrics: Mapping[MetricId, MetricComputation],
+    *,
+    dot_fn: WeightedMetricSum = weighted_metric_sum,
+) -> EvaluationOutcome:
+    """Validate completed `MetricComputation`s, compute `Dot` totals, and assemble the report."""
+    if not isinstance(spec, EvaluatorSpec):
+        return EvaluationOutcome.err(
+            f"spec must be EvaluatorSpec, got {type(spec).__name__}"
+        )
+    if len(spec.metric_ids) == 0 or len(spec.metric_ids) != len(spec.weights):
+        return EvaluationOutcome.err("Invalid spec: metric_ids/weights mismatch or empty")
+    if set(metrics.keys()) != set(spec.metric_ids):
+        return EvaluationOutcome.err(
+            f"Metric keys {sorted(metrics.keys())} do not match spec.metric_ids "
+            f"{sorted(spec.metric_ids)}"
         )
 
-    return _PerMetricIntermediate(
-        metric_id=metric_id,
-        ground_truth_value=gt_value,
-        simulated_value=sim_value,
-        comparison_runs=tuple(comparison_runs),
-        comparison_statistics=comparison_stats,
-        matched_threads=matched,
-        ground_truth_thread_values=tuple(gt_thread_vals),
-        simulated_thread_values=tuple(sim_thread_vals),
-        ground_truth_scalar_mean=gt_scalar_mean,
-        simulated_scalar_mean=sim_scalar_mean,
+    expected_n: int | None = None
+    expected_tag: str | None = None
+    for metric_id in spec.metric_ids:
+        comp = metrics[metric_id]
+        if not isinstance(comp, MetricComputation):
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}] must be MetricComputation, got {type(comp).__name__}"
+            )
+        if comp.metric_id != metric_id:
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}].metric_id={comp.metric_id!r} mismatches key"
+            )
+        n = len(comp.comparison_runs)
+        if n < 2:
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}] requires N >= 2 comparison_runs, got {n}"
+            )
+        if expected_n is None:
+            expected_n = n
+        elif n != expected_n:
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}] run count {n} mismatches {expected_n}"
+            )
+        if comp.comparison_statistics.count != n:
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}] comparison_statistics.count "
+                f"{comp.comparison_statistics.count} != {n}"
+            )
+        tag = comp.ground_truth_value.tag
+        if comp.simulated_value.tag != tag:
+            return EvaluationOutcome.err(
+                f"metrics[{metric_id!r}] simulated_value tag "
+                f"{comp.simulated_value.tag!r} != {tag!r}"
+            )
+        if expected_tag is None:
+            expected_tag = tag
+        elif tag != expected_tag:
+            return EvaluationOutcome.err(
+                f"All participating metrics must share the same tag for Dot: "
+                f"expected {expected_tag!r}, got {tag!r} for {metric_id!r}"
+            )
+        for sim_idx, run_sample in enumerate(comp.comparison_runs):
+            if run_sample.simulated_index != sim_idx:
+                return EvaluationOutcome.err(
+                    f"metrics[{metric_id!r}].comparison_runs[{sim_idx}].simulated_index "
+                    f"is {run_sample.simulated_index}, expected {sim_idx}"
+                )
+            if len(run_sample.candidates) != n:
+                return EvaluationOutcome.err(
+                    f"metrics[{metric_id!r}].comparison_runs[{sim_idx}].candidates "
+                    f"length {len(run_sample.candidates)} != {n}"
+                )
+            gt_idx = run_sample.ground_truth_index
+            if gt_idx < 0 or gt_idx >= n:
+                return EvaluationOutcome.err(
+                    f"metrics[{metric_id!r}].comparison_runs[{sim_idx}].ground_truth_index "
+                    f"{gt_idx} out of range [0, {n})"
+                )
+            if run_sample.best_value != run_sample.candidates[gt_idx]:
+                return EvaluationOutcome.err(
+                    f"metrics[{metric_id!r}].comparison_runs[{sim_idx}].best_value does not "
+                    "equal candidates[ground_truth_index]"
+                )
+            if run_sample.best_value.tag != tag:
+                return EvaluationOutcome.err(
+                    f"metrics[{metric_id!r}].comparison_runs[{sim_idx}].best_value tag "
+                    f"{run_sample.best_value.tag!r} != {tag!r}"
+                )
+
+    assert expected_n is not None
+    weights = list(spec.weights)
+
+    gt_dot = dot_fn([metrics[mid].ground_truth_value for mid in spec.metric_ids], weights)
+    if not gt_dot.is_ok or gt_dot.value is None:
+        return EvaluationOutcome.err(gt_dot.error or "ground_truth Dot failed")
+
+    sim_dot = dot_fn([metrics[mid].simulated_value for mid in spec.metric_ids], weights)
+    if not sim_dot.is_ok or sim_dot.value is None:
+        return EvaluationOutcome.err(sim_dot.error or "simulated Dot failed")
+
+    comp_totals: list[float] = []
+    for sim_idx in range(expected_n):
+        c_dot = dot_fn(
+            [metrics[mid].comparison_runs[sim_idx].best_value for mid in spec.metric_ids],
+            weights,
+        )
+        if not c_dot.is_ok or c_dot.value is None:
+            return EvaluationOutcome.err(c_dot.error or f"comparison[{sim_idx}] Dot failed")
+        comp_totals.append(c_dot.value)
+
+    total_mean = math.fsum(comp_totals) / expected_n
+    total_var = math.fsum((val - total_mean) ** 2 for val in comp_totals) / expected_n
+    total_stddev = math.sqrt(max(0.0, total_var))
+    if not math.isfinite(total_mean) or not math.isfinite(total_stddev):
+        return EvaluationOutcome.err("Non-finite total score summary statistics")
+
+    comparison_total_scores = TotalScoreSamples(
+        values=tuple(comp_totals),
+        mean=total_mean,
+        stddev=total_stddev,
     )
+
+    final_metrics: dict[MetricId, MetricEvaluation] = {
+        metric_id: MetricEvaluation.from_computation(
+            metrics[metric_id],
+            ground_truth_total_score=gt_dot.value,
+            simulated_total_score=sim_dot.value,
+            comparison_total_scores=comparison_total_scores,
+        )
+        for metric_id in spec.metric_ids
+    }
+    return EvaluationOutcome.ok(EvaluationReport(spec=spec, metrics=final_metrics))
 
 
 def evaluate_general_metrics(
@@ -581,77 +633,28 @@ def evaluate_general_metrics(
 ) -> EvaluationOutcome:
     """Evaluate all metrics in `spec` over prepared multi-thread ground-truth and simulated runs.
 
-    Any validation, thread-matching, missing-feature, compatibility, candidate, or
-    aggregation failure immediately returns ``EvaluationOutcome.err(...)`` with no partial report.
+    Follows rev-3318 orchestration:
+      1. `validate_evaluation_inputs(result, spec, methods)`
+      2. `evaluate_metric(result, metric_id, methods[metric_id])` per metric
+      3. `build_evaluation_report(spec, computations)` with `weighted_metric_sum`
+    Any failure returns `EvaluationOutcome.err(...)` with no partial report.
     """
     validation = validate_evaluation_inputs(result, spec, methods)
     if not validation.is_ok:
         return EvaluationOutcome.err(validation.error or "Input validation failed")
 
-    n = len(result.simulated)
-    intermediates: dict[MetricId, _PerMetricIntermediate] = {}
+    computations: dict[MetricId, MetricComputation] = {}
     matcher_cache: dict[str, MatchedThreadMatrix] = {}
-
-    try:
-        for metric_id in spec.metric_ids:
-            intermediates[metric_id] = _evaluate_single_metric(
-                metric_id=metric_id,
-                metric_fn=methods[metric_id],
-                result=result,
-                matcher_cache=matcher_cache,
-                rp_expr_adapter=rp_expr_adapter,
-            )
-
-        weights = list(spec.weights)
-        gt_total = dot(
-            [intermediates[mid].ground_truth_value for mid in spec.metric_ids],
-            weights,
+    for metric_id in spec.metric_ids:
+        outcome = evaluate_metric(
+            result=result,
+            metric_id=metric_id,
+            method=methods[metric_id],
+            matcher_cache=matcher_cache,
+            rp_expr_adapter=rp_expr_adapter,
         )
-        sim_total = dot(
-            [intermediates[mid].simulated_value for mid in spec.metric_ids],
-            weights,
-        )
-        comparison_total_values = tuple(
-            dot(
-                [
-                    intermediates[mid].comparison_runs[sim_idx].best_value
-                    for mid in spec.metric_ids
-                ],
-                weights,
-            )
-            for sim_idx in range(n)
-        )
-        total_mean = math.fsum(comparison_total_values) / n
-        total_var = math.fsum((val - total_mean) ** 2 for val in comparison_total_values) / n
-        total_stddev = math.sqrt(max(0.0, total_var))
-        if not math.isfinite(total_mean) or not math.isfinite(total_stddev):
-            raise ValueError("Non-finite total score summary statistics")
+        if not outcome.is_ok or outcome.computation is None:
+            return EvaluationOutcome.err(outcome.error or f"EvaluateMetric failed for {metric_id}")
+        computations[metric_id] = outcome.computation
 
-        comparison_total_scores = TotalScoreSamples(
-            values=comparison_total_values,
-            mean=total_mean,
-            stddev=total_stddev,
-        )
-
-        metrics_map: dict[MetricId, MetricEvaluation] = {}
-        for metric_id in spec.metric_ids:
-            inter = intermediates[metric_id]
-            metrics_map[metric_id] = MetricEvaluation(
-                metric_id=metric_id,
-                ground_truth_value=inter.ground_truth_value,
-                simulated_value=inter.simulated_value,
-                comparison_runs=inter.comparison_runs,
-                comparison_statistics=inter.comparison_statistics,
-                ground_truth_total_score=gt_total,
-                simulated_total_score=sim_total,
-                comparison_total_scores=comparison_total_scores,
-                matched_threads=inter.matched_threads,
-                ground_truth_thread_values=inter.ground_truth_thread_values,
-                simulated_thread_values=inter.simulated_thread_values,
-                ground_truth_scalar_mean=inter.ground_truth_scalar_mean,
-                simulated_scalar_mean=inter.simulated_scalar_mean,
-            )
-
-        return EvaluationOutcome.ok(EvaluationReport(spec=spec, metrics=metrics_map))
-    except Exception as exc:
-        return EvaluationOutcome.err(f"{type(exc).__name__}: {exc}")
+    return build_evaluation_report(spec, computations, dot_fn=weighted_metric_sum)

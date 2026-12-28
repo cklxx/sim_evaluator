@@ -14,6 +14,7 @@ from sim_evaluator import (
     CallwatchThreadData,
     ComparableFeature,
     EvaluatorSpec,
+    MetricBoundary,
     MetricFunction,
     MetricValue,
     MultiRun,
@@ -242,9 +243,13 @@ class TestNsysAdapterAndPreparation:
         methods.register(
             "custom_thread_latency_stddev",
             MetricFunction(
+                feature_selector=lambda run, tid: run.extra[tid],
                 thread_matcher="MatchThreadByStackSet",
                 calc_metric="ScalarStddev",
-                feature_getter=lambda run, tid: run.extra.get(tid),
+                boundary=MetricBoundary(
+                    empty_value=MetricValue.smaller_is_better(0.0, unit="ms"),
+                    unmatched_value=None,
+                ),
             ),
         )
         assert "custom_thread_latency_stddev" in methods

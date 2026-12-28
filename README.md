@@ -3,24 +3,26 @@
 AI Infra 仿真通用评估器的独立 Python 实现。评估器按物理线程 `(pid, tid)` 组织每次运行特征，通过双星型线程匹配对齐多次运行后计算距离，不依赖 GPU、LLM judge 或业务权重。
 
 - 形式化契约与公式：[docs/general-metrics-evaluator.md](docs/general-metrics-evaluator.md)
+- 完整端到端案例解析：[docs/complete-case.md](docs/complete-case.md)
 - AI Agent 评估与自动截图规范：[AGENTS.md](AGENTS.md)
 
 ## 核心指标
 
-| 指标 | MetricId | Tag | 比对对象 |
+| 指标 | MetricId | 默认选择与匹配 | 算法与边界 |
 | --- | --- | --- | --- |
-| 调用栈差异 | `callwatch_stack_distance` | `distance` | 栈集合与次数（`FeaturewiseGini`） |
-| 调用顺序差异 | `callwatch_call_order_distance` | `distance` | 完整调用序列（`StructuralDiff`） |
-| 执行事件结构差异 | `nsys_structure_distance` | `distance` | 线程事件序列（`StructuralDiff`） |
+| 调用栈差异 | `callwatch_stack_distance` | `CallwatchStackCounts` + `MatchThreadByStackSet` | `FeaturewiseGini`（`distance`: 空 `0` / 缺 `1`） |
+| 调用顺序差异 | `callwatch_call_order_distance` | `CallwatchStackSeq` + `MatchThreadByStackSeq` | `StructuralDiff`（`distance`: 空 `0` / 缺 `1`） |
+| 执行事件结构差异 | `nsys_structure_distance` | `NsysTimeline` + `MatchThreadByNsysTimeline` | `StructuralDiff`（`distance`: 空 `0` / 缺 `1`） |
 
 ## 模块架构
 
 | 模块 | 职责 |
 | --- | --- |
-| 线程特征模型 | `MultiRun[AIInfraExecResult]`、`CallwatchData`、`NsysData`（区分 `$thread_id` 与 `$raw_row_uid`） |
-| 双星型线程匹配 | `BuildRunGroupMatches`、`GroupRunPairMatches`、`TwoGroupRunPairMatches`、`BuildTwoStarThreadMatrix` 与匈牙利/KM 求解 |
-| 聚合与校验 | 缺失线程 `nil` 计分、先线程等权平均再跨参考择优、同 tag `Dot` 点积与完整输入校验 |
-| 准备与导出 | `callwatch/1`、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)` 解析、`from-dir` 评估与 Perfetto 双轨导出 |
+| `execution_data` | `MultiRun[AIInfraExecResult]`、`CallwatchData`、`NsysData`（区分 `$thread_id` 与 `$raw_row_uid`） |
+| `thread_matching` | `BuildRunGroupMatches`、`BuildTwoStarThreadMatrix`、`ValidateMatchedThreads` 与匈牙利/KM 求解 |
+| `metric_evaluation` | `ThreadFeatureSelector`、`MetricBoundary`、`EvaluateMetric`（单指标完整计算） |
+| `evaluation_report` | `DotOutcome`、`BuildEvaluationReport`（全指标同 tag `Dot` 汇总与报告生成） |
+| `adapters` / `cli` | `callwatch/1`、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)` 解析、`from-dir` 与 Perfetto 双轨导出 |
 
 ## 安装
 

@@ -1,0 +1,420 @@
+{
+  "spec": {
+    "metric_ids": [
+      "callwatch_stack_distance",
+      "callwatch_call_order_distance",
+      "nsys_structure_distance"
+    ],
+    "weights": [
+      0.3333333333333333,
+      0.3333333333333333,
+      0.3333333333333333
+    ]
+  },
+  "result": {
+    "ground_truth": [
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "101:1001": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            },
+            "101:1002": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce"
+              ]
+            },
+            "101:1003": {
+              "stack_counts": {
+                "dcp.serialize": 1,
+                "posix.write": 1,
+                "posix.fsync": 1
+              },
+              "stack_seq": [
+                "dcp.serialize",
+                "posix.write",
+                "posix.fsync"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:101:1001": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:101:1002": [
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord"
+            ],
+            "thread:101:1003": [
+              "cudaMemcpyAsync",
+              "cudaStreamSynchronize"
+            ]
+          }
+        }
+      },
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "102:2005": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce"
+              ]
+            },
+            "102:2008": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            },
+            "102:2009": {
+              "stack_counts": {
+                "dcp.serialize": 1,
+                "posix.write": 1,
+                "posix.fsync": 1
+              },
+              "stack_seq": [
+                "dcp.serialize",
+                "posix.write",
+                "posix.fsync"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:102:2005": [
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord"
+            ],
+            "thread:102:2008": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:102:2009": [
+              "cudaMemcpyAsync",
+              "cudaStreamSynchronize"
+            ]
+          }
+        }
+      },
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "103:3001": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce"
+              ]
+            },
+            "103:3004": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:103:3001": [
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord"
+            ],
+            "thread:103:3004": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ]
+          }
+        }
+      }
+    ],
+    "simulated": [
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "201:4002": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "bwd.gemm",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "nccl.allreduce",
+                "nccl.allreduce"
+              ]
+            },
+            "201:4007": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            },
+            "201:4009": {
+              "stack_counts": {
+                "dcp.serialize": 1,
+                "posix.write": 1,
+                "posix.fsync": 1
+              },
+              "stack_seq": [
+                "dcp.serialize",
+                "posix.write",
+                "posix.fsync"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:201:4002": [
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaEventRecord",
+              "cudaEventRecord"
+            ],
+            "thread:201:4007": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:201:4009": [
+              "cudaMemcpyAsync",
+              "cudaStreamSynchronize"
+            ]
+          }
+        }
+      },
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "202:5003": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            },
+            "202:5006": {
+              "stack_counts": {
+                "dcp.serialize": 1,
+                "posix.write": 1,
+                "posix.fsync": 1
+              },
+              "stack_seq": [
+                "dcp.serialize",
+                "posix.write",
+                "posix.fsync"
+              ]
+            },
+            "202:5008": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:202:5003": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:202:5006": [
+              "cudaMemcpyAsync",
+              "cudaStreamSynchronize"
+            ],
+            "thread:202:5008": [
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord"
+            ]
+          }
+        }
+      },
+      {
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "203:6002": {
+              "stack_counts": {
+                "fsdp.all_gather": 2,
+                "linear.fwd": 2,
+                "loss.backward": 2,
+                "adam.step": 2
+              },
+              "stack_seq": [
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step",
+                "fsdp.all_gather",
+                "linear.fwd",
+                "loss.backward",
+                "adam.step"
+              ]
+            },
+            "203:6005": {
+              "stack_counts": {
+                "bwd.gemm": 3,
+                "nccl.allreduce": 3
+              },
+              "stack_seq": [
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce",
+                "bwd.gemm",
+                "nccl.allreduce"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:203:6002": [
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:203:6005": [
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord",
+              "cudaLaunchKernel",
+              "cudaEventRecord"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

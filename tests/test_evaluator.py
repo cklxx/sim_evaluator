@@ -16,6 +16,7 @@ from sim_evaluator import (
     EvaluatorMethods,
     EvaluatorSpec,
     GTAndSim,
+    MetricBoundary,
     MetricFunction,
     MetricValue,
     MultiRun,
@@ -25,10 +26,16 @@ from sim_evaluator import (
     Pair,
     ThreadId,
     ThreadwiseComparableCase,
+    build_evaluation_report,
     default_evaluator_methods,
+    dot_outcome,
     evaluate_general_metrics,
+    evaluate_metric,
     flatten_comparable_case,
+    match_thread_by_stack_set,
     unflatten_comparable_case,
+    validate_evaluation_inputs,
+    validate_matched_threads,
 )
 
 
@@ -174,13 +181,9 @@ class TestEvaluateGeneralMetrics:
         assert me.simulated_value == MetricValue.distance(0.0)
         assert me.comparison_statistics.mean == MetricValue.distance(0.0)
 
-    def test_thread_collected_only_by_callwatch_becomes_nil_in_nsys(self) -> None:
-        # Thread (1, 1) in both callwatch & nsys; thread (1, 2) in callwatch ONLY in sim_1
-        # MatchThreadByStackSet succeeds (all candidate threads have callwatch).
-        # In nsys_structure_distance (reusing MatchThreadByStackSet):
-        #   - GT runs have col 1 absent in nsys (None) -> GT nsys only averages col 0 -> 0.0
-        #   - Sim runs have col 1 present in nsys only in sim_1? Here absent in both sim_0 & sim_1
-        #     except gt_0 has nsys for col 1 -> 1-sided missing in nsys -> distance 1.0!
+    def test_thread_missing_from_nsys_source_is_contract_error(self) -> None:
+        # rev 3331 contract: selector ONLY accepts real ThreadId from MatchedThreadMatrix;
+        # source absence for a real thread is a hard contract error (NOT an unmatched nil thread).
         gt_0 = _exec_run(
             {(1, 1): ["main"], (1, 2): ["helper"]},
             {(1, 1): ["cudaMalloc"], (1, 2): ["osrt:read"]},
@@ -199,15 +202,16 @@ class TestEvaluateGeneralMetrics:
             {(4, 1): ["cudaMalloc"]},
         )
 
-        # Using custom simple sequence metric so this test runs even without rp_expr
         def exact_seq_diff(feats: Sequence[ComparableFeature]) -> MetricValue:
             return MetricValue.distance(0.0 if all(f == feats[0] for f in feats) else 1.0)
 
         methods = EvaluatorMethods(
             {
                 "nsys_structure_distance": MetricFunction(
+                    feature_selector="NsysTimeline",
                     thread_matcher="MatchThreadByStackSet",
                     calc_metric=exact_seq_diff,
+                    boundary=MetricBoundary.distance(),
                 ),
             }
         )
@@ -216,9 +220,21 @@ class TestEvaluateGeneralMetrics:
             spec=EvaluatorSpec(["nsys_structure_distance"], [1.0]),
             methods=methods,
         )
-        assert outcome.is_ok and outcome.report is not None
-        me = outcome.report.metrics["nsys_structure_distance"]
-        # Both col 0 (matched 0.0) and col 1 (present in GT nsys, missing in Sim nsys -> 1.0)
+        assert not outcome.is_ok
+        assert outcome.error is not None
+        assert "missing required nsys feature" in outcome.error
+
+        # By contrast, when the thread is genuinely absent from sim runs (so matrix has nil),
+        # boundary.unmatched_value = distance(1.0) applies cleanly!
+        sim_0_no_helper = _exec_run({(3, 1): ["main"]}, {(3, 1): ["cudaMalloc"]})
+        sim_1_no_helper = _exec_run({(4, 1): ["main"]}, {(4, 1): ["cudaMalloc"]})
+        ok_outcome = evaluate_general_metrics(
+            result=MultiRun([gt_0, gt_1], [sim_0_no_helper, sim_1_no_helper]),
+            spec=EvaluatorSpec(["nsys_structure_distance"], [1.0]),
+            methods=methods,
+        )
+        assert ok_outcome.is_ok and ok_outcome.report is not None
+        me = ok_outcome.report.metrics["nsys_structure_distance"]
         assert me.comparison_runs[0].candidate_thread_values[0] == (
             MetricValue.distance(0.0),
             MetricValue.distance(1.0),
@@ -247,13 +263,17 @@ class TestEvaluateGeneralMetrics:
         )
         multi = MultiRun([gt_0, gt_1], [sim_0, sim_1])
 
-        # Without missing_thread_value -> MUST fail with error!
+        # With boundary.unmatched_value=None -> MUST fail with error when missing thread occurs!
         methods_no_penalty = EvaluatorMethods(
             {
                 "lat_std": MetricFunction(
+                    feature_selector=_extra_getter("lat"),
                     thread_matcher="MatchThreadByStackSet",
                     calc_metric="ScalarStddev",
-                    feature_getter=_extra_getter("lat"),
+                    boundary=MetricBoundary(
+                        empty_value=MetricValue.smaller_is_better(0.0, unit="ms"),
+                        unmatched_value=None,
+                    ),
                 )
             }
         )
@@ -263,17 +283,20 @@ class TestEvaluateGeneralMetrics:
             methods=methods_no_penalty,
         )
         assert not out_err.is_ok
-        assert out_err.error is not None and "missing_thread_value" in out_err.error
+        assert out_err.error is not None and "unmatched_value" in out_err.error
 
-        # With predefined missing_thread_value -> succeeds AND sets simulated_scalar_mean = None
+        # With predefined boundary.unmatched_value -> succeeds AND sets simulated_scalar_mean = None
         # because simulated group has an incomplete thread column, while GT is complete!
         methods_with_penalty = EvaluatorMethods(
             {
                 "lat_std": MetricFunction(
+                    feature_selector=_extra_getter("lat"),
                     thread_matcher="MatchThreadByStackSet",
                     calc_metric="ScalarStddev",
-                    feature_getter=_extra_getter("lat"),
-                    missing_thread_value=MetricValue.smaller_is_better(100.0, unit="ms"),
+                    boundary=MetricBoundary(
+                        empty_value=MetricValue.smaller_is_better(0.0, unit="ms"),
+                        unmatched_value=MetricValue.smaller_is_better(100.0, unit="ms"),
+                    ),
                 )
             }
         )
@@ -325,12 +348,17 @@ class TestEvaluateGeneralMetrics:
             ref_val = float(features[0].value)  # type: ignore[arg-type]
             return MetricValue(tag=tag, value=ref_val)  # type: ignore[arg-type]
 
+        empty_v = 1.0 if tag == "similarity" else 0.0
         methods = EvaluatorMethods(
             {
                 "m": MetricFunction(
+                    feature_selector=_extra_getter("v"),
                     thread_matcher="MatchThreadByStackSet",
                     calc_metric=custom_calc,
-                    feature_getter=_extra_getter("v"),
+                    boundary=MetricBoundary(
+                        empty_value=MetricValue(tag=tag, value=empty_v),  # type: ignore[arg-type]
+                        unmatched_value=None,
+                    ),
                 )
             }
         )
@@ -354,10 +382,18 @@ class TestEvaluateGeneralMetrics:
         ]
         methods = EvaluatorMethods(
             {
-                "callwatch_stack_distance": MetricFunction(calc_metric="FeaturewiseGini"),
+                "callwatch_stack_distance": MetricFunction(
+                    feature_selector="CallwatchStackCounts",
+                    calc_metric="FeaturewiseGini",
+                    boundary=MetricBoundary.distance(),
+                ),
                 "lat_std": MetricFunction(
+                    feature_selector=_extra_getter("lat"),
                     calc_metric="ScalarStddev",
-                    feature_getter=_extra_getter("lat"),
+                    boundary=MetricBoundary(
+                        empty_value=MetricValue.smaller_is_better(0.0, unit="ms"),
+                        unmatched_value=None,
+                    ),
                 ),
             }
         )
@@ -473,3 +509,103 @@ class TestFlattenComparableCase:
         restored = unflatten_comparable_case([s.upper() for s in flat.data], flat.indexes)
         assert restored.as_thread_unmatched().tag == branch
         assert restored.as_thread_unmatched().as_pair() == Pair("LEFT", "RIGHT")
+
+
+class TestRev3331ModuleContracts:
+    def test_evaluate_metric_and_build_evaluation_report_standalone(self) -> None:
+        gt = [
+            _exec_run({(10, 1): ["s1", "s2"], (10, 2): ["w1"]}),
+            _exec_run({(11, 1): ["s1", "s2"], (11, 2): ["w1"]}),
+        ]
+        sim = [
+            _exec_run({(20, 9): ["s1", "s2"], (20, 8): ["w1"]}),
+            _exec_run({(21, 9): ["s1", "s2"], (21, 8): ["w1"]}),
+        ]
+        multi = MultiRun(gt, sim)
+        methods = default_evaluator_methods()
+
+        comp_out = evaluate_metric(
+            result=multi,
+            metric_id="callwatch_stack_distance",
+            method=methods["callwatch_stack_distance"],
+        )
+        assert comp_out.is_ok and comp_out.computation is not None
+        comp = comp_out.computation
+        assert comp.metric_id == "callwatch_stack_distance"
+        assert comp.ground_truth_value == MetricValue.distance(0.0)
+        assert comp.simulated_value == MetricValue.distance(0.0)
+        assert comp.comparison_statistics.mean == MetricValue.distance(0.0)
+
+        spec = EvaluatorSpec(["callwatch_stack_distance"], [1.0])
+        report_out = build_evaluation_report(
+            spec,
+            {"callwatch_stack_distance": comp},
+            dot_fn=dot_outcome,
+        )
+        assert report_out.is_ok and report_out.report is not None
+        me = report_out.report.metrics["callwatch_stack_distance"]
+        assert me.ground_truth_total_score == 0.0
+        assert me.simulated_total_score == 0.0
+        assert me.comparison_total_scores.values == (0.0, 0.0)
+
+    def test_validate_matched_threads_returns_validation_result(self) -> None:
+        gt = [_exec_run({(1, 1): ["a"]}), _exec_run({(2, 1): ["a"]})]
+        sim = [_exec_run({(3, 1): ["a"]}), _exec_run({(4, 1): ["a"]})]
+        multi = MultiRun(gt, sim)
+        matched = match_thread_by_stack_set(multi)
+        res = validate_matched_threads(multi, matched)
+        assert res.is_ok
+
+    def test_metric_boundary_rejects_mismatched_tag_or_unit(self) -> None:
+        with pytest.raises(ValueError, match="must match empty_value tag"):
+            MetricBoundary(
+                empty_value=MetricValue.distance(0.0),
+                unmatched_value=MetricValue.similarity(0.0),
+            )
+        with pytest.raises(ValueError, match="must match empty_value unit"):
+            MetricBoundary(
+                empty_value=MetricValue.smaller_is_better(0.0, unit="ms"),
+                unmatched_value=MetricValue.smaller_is_better(10.0, unit="s"),
+            )
+
+    def test_validate_inputs_checks_selector_calc_and_boundary_compatibility(self) -> None:
+        gt = [_exec_run({(1, 1): ["a"]}), _exec_run({(2, 1): ["a"]})]
+        sim = [_exec_run({(3, 1): ["a"]}), _exec_run({(4, 1): ["a"]})]
+        multi = MultiRun(gt, sim)
+
+        # CallwatchStackSeq incompatible with FeaturewiseGini
+        bad_pair = EvaluatorMethods(
+            {
+                "m": MetricFunction(
+                    feature_selector="CallwatchStackSeq",
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric="FeaturewiseGini",
+                    boundary=MetricBoundary.distance(),
+                )
+            }
+        )
+        res1 = validate_evaluation_inputs(multi, EvaluatorSpec(["m"], [1.0]), bad_pair)
+        assert not res1.is_ok and res1.error is not None and "incompatible" in res1.error
+
+        # FeaturewiseGini incompatible with similarity boundary
+        bad_boundary = EvaluatorMethods(
+            {
+                "m": MetricFunction(
+                    feature_selector="CallwatchStackCounts",
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric="FeaturewiseGini",
+                    boundary=MetricBoundary.similarity(),
+                )
+            }
+        )
+        res2 = validate_evaluation_inputs(multi, EvaluatorSpec(["m"], [1.0]), bad_boundary)
+        assert not res2.is_ok and res2.error is not None and "distance" in res2.error
+
+    def test_dot_outcome_returns_explicit_error_on_mixed_tags(self) -> None:
+        out = dot_outcome(
+            [MetricValue.distance(0.2), MetricValue.similarity(0.8)],
+            [0.5, 0.5],
+        )
+        assert not out.is_ok
+        assert out.value is None
+        assert out.error is not None and "same tag" in out.error
