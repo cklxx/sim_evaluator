@@ -15,6 +15,7 @@ ElementT = str | int
 ElemT = TypeVar("ElemT", bound=ElementT)
 MetricId = str
 DotResult = float
+RunIndex = int
 ThreadId = tuple[int, int]
 NsysTimelineData = tuple[str, ...]
 
@@ -787,25 +788,164 @@ class RunPairThreadMatch:
         }
 
 
+@dataclass(frozen=True, order=True)
+class RunPairIndices:
+    """Canonical run-pair edge key `(first_run, second_run)` with `first_run < second_run`."""
+
+    first_run: RunIndex
+    second_run: RunIndex
+
+    def __post_init__(self) -> None:
+        if not is_strict_int(self.first_run) or self.first_run < 0:
+            raise ValueError(
+                f"RunPairIndices.first_run must be non-negative int, got {self.first_run!r}"
+            )
+        if not is_strict_int(self.second_run) or self.second_run < 0:
+            raise ValueError(
+                f"RunPairIndices.second_run must be non-negative int, got {self.second_run!r}"
+            )
+        if self.first_run >= self.second_run:
+            raise ValueError(
+                f"RunPairIndices requires first_run < second_run, "
+                f"got ({self.first_run}, {self.second_run})"
+            )
+
+    def to_key(self) -> str:
+        return f"{self.first_run}:{self.second_run}"
+
+    def to_dict(self) -> dict[str, int]:
+        return {"first_run": self.first_run, "second_run": self.second_run}
+
+
+@dataclass(frozen=True)
+class GroupRunPairMatches:
+    """Complete intra-group pairwise thread-matching table for `run_count >= 2` runs."""
+
+    run_count: int
+    matches: Mapping[RunPairIndices, RunPairThreadMatch]
+
+    def __init__(
+        self,
+        run_count: int,
+        matches: Mapping[RunPairIndices, RunPairThreadMatch],
+    ) -> None:
+        if not is_strict_int(run_count) or run_count < 2:
+            raise ValueError(
+                f"GroupRunPairMatches.run_count must be int >= 2, got {run_count!r}"
+            )
+        if not isinstance(matches, Mapping):
+            raise TypeError("GroupRunPairMatches.matches must be a mapping")
+        expected_keys = {
+            RunPairIndices(i, j) for i in range(run_count) for j in range(i + 1, run_count)
+        }
+        clean: dict[RunPairIndices, RunPairThreadMatch] = {}
+        for key, val in matches.items():
+            if not isinstance(key, RunPairIndices):
+                raise TypeError(
+                    f"GroupRunPairMatches key must be RunPairIndices, got {type(key).__name__}"
+                )
+            if key.second_run >= run_count:
+                raise ValueError(
+                    f"RunPairIndices {key!r} out of range for run_count={run_count}"
+                )
+            if not isinstance(val, RunPairThreadMatch):
+                raise TypeError(
+                    f"GroupRunPairMatches[{key!r}] must be RunPairThreadMatch, "
+                    f"got {type(val).__name__}"
+                )
+            clean[key] = val
+        actual_keys = set(clean.keys())
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            extra = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                f"GroupRunPairMatches keys mismatch for run_count={run_count} "
+                f"(missing={missing}, extra={extra})"
+            )
+        object.__setattr__(self, "run_count", run_count)
+        object.__setattr__(self, "matches", clean)
+
+    def get_oriented(self, first_run: RunIndex, second_run: RunIndex) -> RunPairThreadMatch:
+        """Return match oriented from `first_run` to `second_run`, reversing cache if needed."""
+        if first_run == second_run:
+            raise ValueError("Cannot orient pair match for identical run index")
+        if first_run < second_run:
+            return self.matches[RunPairIndices(first_run, second_run)]
+        return self.matches[RunPairIndices(second_run, first_run)].reversed()
+
+    def to_pairwise_distances(self) -> tuple[tuple[float, ...], ...]:
+        """Derive the `N x N` symmetric distance matrix with 0 diagonal."""
+        n = self.run_count
+        mat: list[list[float]] = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = self.matches[RunPairIndices(i, j)].distance
+                mat[i][j] = d
+                mat[j][i] = d
+        return tuple(tuple(row) for row in mat)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_count": self.run_count,
+            "matches": {
+                key.to_key(): self.matches[key].to_dict() for key in sorted(self.matches)
+            },
+        }
+
+
+@dataclass(frozen=True)
+class TwoGroupRunPairMatches:
+    """Intra-group pairwise matching results for ground_truth and simulated groups."""
+
+    ground_truth: GroupRunPairMatches
+    simulated: GroupRunPairMatches
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ground_truth, GroupRunPairMatches):
+            raise TypeError("TwoGroupRunPairMatches.ground_truth must be GroupRunPairMatches")
+        if not isinstance(self.simulated, GroupRunPairMatches):
+            raise TypeError("TwoGroupRunPairMatches.simulated must be GroupRunPairMatches")
+        if self.ground_truth.run_count != self.simulated.run_count:
+            raise ValueError(
+                "TwoGroupRunPairMatches requires equal run_count, got "
+                f"ground_truth={self.ground_truth.run_count} vs "
+                f"simulated={self.simulated.run_count}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ground_truth": self.ground_truth.to_dict(),
+            "simulated": self.simulated.to_dict(),
+        }
+
+
 @dataclass(frozen=True)
 class StarThreadMatrix:
-    """Intra-group star-aligned thread matrix for N runs."""
+    """Intra-group pairwise matches and star-aligned thread matrix for N runs."""
 
-    center_run_index: int
+    group_matches: GroupRunPairMatches
+    center_run_index: RunIndex
     pairwise_distances: tuple[tuple[float, ...], ...]
     run_thread_ids: tuple[tuple[ThreadId | None, ...], ...]
 
     def __init__(
         self,
-        center_run_index: int,
+        group_matches: GroupRunPairMatches,
+        center_run_index: RunIndex,
         pairwise_distances: Sequence[Sequence[float]],
         run_thread_ids: Sequence[Sequence[ThreadId | None]],
     ) -> None:
+        if not isinstance(group_matches, GroupRunPairMatches):
+            raise TypeError(
+                f"StarThreadMatrix.group_matches must be GroupRunPairMatches, "
+                f"got {type(group_matches).__name__}"
+            )
         if not is_strict_int(center_run_index) or center_run_index < 0:
             raise ValueError(
                 f"StarThreadMatrix.center_run_index must be non-negative int, "
                 f"got {center_run_index!r}"
             )
+        object.__setattr__(self, "group_matches", group_matches)
         object.__setattr__(self, "center_run_index", center_run_index)
         object.__setattr__(
             self,
@@ -820,6 +960,7 @@ class StarThreadMatrix:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "group_matches": self.group_matches.to_dict(),
             "center_run_index": self.center_run_index,
             "pairwise_distances": [list(row) for row in self.pairwise_distances],
             "run_thread_ids": [
@@ -1103,6 +1244,10 @@ def unflatten_comparable_case(
 
 
 MatchRunPair = Callable[[Pair[AIInfraExecResult]], RunPairThreadMatch]
+BuildRunGroupMatches = Callable[
+    [Sequence[AIInfraExecResult], MatchRunPair],
+    GroupRunPairMatches,
+]
 CustomMatcher = Callable[[MultiRun[AIInfraExecResult]], MatchedThreadMatrix]
 ThreadMatcher = BuiltinThreadMatcherName | CustomMatcher | None
 CustomMetric = Callable[[Sequence[ComparableFeature]], MetricValue]

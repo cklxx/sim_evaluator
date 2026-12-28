@@ -10,13 +10,17 @@ from sim_evaluator import (
     AIInfraExecResult,
     CallwatchData,
     CallwatchThreadData,
+    GroupRunPairMatches,
     MatchedThreadMatrix,
     MultiRun,
     NsysData,
     NsysRowId,
     Pair,
+    RunPairIndices,
     RunPairThreadMatch,
     StarThreadMatrix,
+    TwoGroupRunPairMatches,
+    build_run_group_matches,
     build_two_star_thread_matrix,
     is_rp_expr_available,
     make_run_pair_matcher,
@@ -187,16 +191,36 @@ class TestTwoStarThreadMatching:
         assert m_nsys.ground_truth_star.pairwise_distances[0][1] == 0.0
         assert m_nsys.center_thread_pairs == (Pair((10, 1), (20, 8)), Pair((10, 2), (20, 9)))
 
-    def test_build_two_star_rejects_incomplete_pair_matches_and_bad_validation(self) -> None:
+    def test_rev3186_group_matches_types_and_validation(self) -> None:
         r0 = _run({(1, 1): ["a"]})
         r1 = _run({(2, 2): ["a"]})
         multi = MultiRun([r0, r1], [r0, r1])
         matcher = make_run_pair_matcher(lambda _a, _ta, _b, _tb: 0.0)
-        with pytest.raises(ValueError, match="group_pair_matches keys mismatch"):
-            build_two_star_thread_matrix(multi, MultiRun([{}], [{}]), matcher)
+
+        # BuildTwoStarThreadMatrix takes input_runs as sole business input (rev3186)
+        built = build_two_star_thread_matrix(multi, match_run_pair=matcher)
+        validate_matched_thread_matrix(built, multi)
+        assert built.ground_truth_star.group_matches.run_count == 2
+        assert RunPairIndices(0, 1) in built.ground_truth_star.group_matches.matches
+        assert built.ground_truth_star.to_dict()["group_matches"]["run_count"] == 2
+
+        # RunPairIndices & GroupRunPairMatches invariants
+        with pytest.raises(ValueError, match="first_run < second_run"):
+            RunPairIndices(1, 1)
+        with pytest.raises(ValueError, match="keys mismatch"):
+            GroupRunPairMatches(run_count=2, matches={})
+
+        gm = build_run_group_matches([r0, r1], matcher)
+        two_gm = TwoGroupRunPairMatches(ground_truth=gm, simulated=gm)
+        assert two_gm.ground_truth.run_count == 2
 
         # Forged MatchedThreadMatrix with wrong center_run_index is caught by validation
+        gm_02 = GroupRunPairMatches(
+            run_count=2,
+            matches={RunPairIndices(0, 1): RunPairThreadMatch(0.2, [Pair((1, 1), (2, 2))], [], [])},
+        )
         bad_star = StarThreadMatrix(
+            group_matches=gm_02,
             center_run_index=1,  # tie with 0, so 0 MUST be chosen!
             pairwise_distances=[[0.0, 0.2], [0.2, 0.0]],
             run_thread_ids=[[(1, 1)], [(2, 2)]],
@@ -210,8 +234,25 @@ class TestTwoStarThreadMatching:
         with pytest.raises(ValueError, match="does not minimize row sums"):
             validate_matched_thread_matrix(bad_matrix, multi)
 
+        # Mismatch between pairwise_distances and group_matches is caught
+        inconsistent_star = StarThreadMatrix(
+            group_matches=gm,  # distance 0.0
+            center_run_index=0,
+            pairwise_distances=[[0.0, 0.5], [0.5, 0.0]],  # claims 0.5!
+            run_thread_ids=[[(1, 1)], [(2, 2)]],
+        )
+        inconsistent_matrix = MatchedThreadMatrix(
+            ground_truth_star=inconsistent_star,
+            simulated_star=inconsistent_star,
+            center_thread_pairs=[Pair((1, 1), (1, 1))],
+            thread_id_matrix=MultiRun([[(1, 1)], [(2, 2)]], [[(1, 1)], [(2, 2)]]),
+        )
+        with pytest.raises(ValueError, match="!= group_matches distance"):
+            validate_matched_thread_matrix(inconsistent_matrix, multi)
+
         # Forged cross-group merge not in center_thread_pairs is caught
         good_star = StarThreadMatrix(
+            group_matches=gm,
             center_run_index=0,
             pairwise_distances=[[0.0, 0.0], [0.0, 0.0]],
             run_thread_ids=[[(1, 1)], [(2, 2)]],

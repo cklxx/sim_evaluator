@@ -97,10 +97,10 @@ MatchThreadByStackSet =
      MatchedThreadMatrix
   <- $input MultiRun[AIInfraExecResult]  { 真卡与仿真各 N 次已准备的线程特征 }
   <- {
-       用调用栈及次数的 FeaturewiseGini 绑定 MatchRunPair；
-       两组分别对全部无序 run 对调用该函数并缓存匹配结果；
-       将 input、group_pair_matches 与匹配函数传给 BuildTwoStarThreadMatrix
+       用调用栈及次数的 FeaturewiseGini 绑定内部 MatchRunPair；
+       将 input 交给 BuildTwoStarThreadMatrix，内部复用该算法依赖
      }
+  <- $build_matrix BuildTwoStarThreadMatrix
 ```
 
 #### `MatchThreadByStackSeq`：按 callwatch 的调用栈序列匹配
@@ -110,10 +110,10 @@ MatchThreadByStackSeq =
      MatchedThreadMatrix
   <- $input MultiRun[AIInfraExecResult]  { 真卡与仿真各 N 次已准备的线程特征 }
   <- {
-       用完整调用栈序列的 StructuralDiff 绑定 MatchRunPair；
-       两组分别对全部无序 run 对调用该函数并缓存匹配结果；
-       将 input、group_pair_matches 与匹配函数传给 BuildTwoStarThreadMatrix
+       用完整调用栈序列的 StructuralDiff 绑定内部 MatchRunPair；
+       将 input 交给 BuildTwoStarThreadMatrix，内部复用该算法依赖
      }
+  <- $build_matrix BuildTwoStarThreadMatrix
 ```
 
 #### `MatchThreadByNsysTimeline`：按 nsys 每行 timeline 匹配
@@ -123,33 +123,51 @@ MatchThreadByNsysTimeline =
      MatchedThreadMatrix
   <- $input MultiRun[AIInfraExecResult]  { 真卡与仿真各 N 次已准备的线程特征 }
   <- {
-       用线程 timeline 序列的 StructuralDiff 绑定 MatchRunPair；
-       两组分别对全部无序 run 对调用该函数并缓存匹配结果；
-       将 input、group_pair_matches 与匹配函数传给 BuildTwoStarThreadMatrix
+       用线程 timeline 序列的 StructuralDiff 绑定内部 MatchRunPair；
+       将 input 交给 BuildTwoStarThreadMatrix，内部复用该算法依赖
      }
+  <- $build_matrix BuildTwoStarThreadMatrix
 ```
 
-#### `BuildTwoStarThreadMatrix`：公共双星型构造
+#### `BuildTwoStarThreadMatrix`：选择两组中心并构建线程匹配矩阵
 
 ```viba
 BuildTwoStarThreadMatrix =
      MatchedThreadMatrix
-  <- $input MultiRun[AIInfraExecResult]                                   { 原始两组线程特征，用于中心匹配及完整线程覆盖 }
-  <- $group_pair_matches MultiRun[dict[(int, int), RunPairThreadMatch]]   { 两组各自全部无序 run 对的匹配结果 }
-  <- $match_run_pair MatchRunPair                                         { 与组内匹配相同规则的两 run 匹配函数 }
+  <- $input MultiRun[AIInfraExecResult]               { 唯一业务输入：真卡与仿真各 N 次线程特征 }
   <- {
-       从组内匹配距离构造两个对称矩阵，按行和最小选中心；
-       复用中心到本组其他 run 的已存匹配关系，建立两个星型；
-       调用 match_run_pair 匹配两个中心，合并对应列；
-       保留未匹配线程与原始 run 下标，返回 MatchedThreadMatrix
+       分别对 input.ground_truth 与 input.simulated 调用 build_ground_matches；
+       将两个 GroupRunPairMatches 直接存入 TwoGroupRunPairMatches 的对应字段；
+       从各组匹配距离选 RunIndex 中心，建立 StarThreadMatrix；
+       用相同 MatchRunPair 匹配两个中心并合并，保留全部未匹配线程
      }
+  <- $build_ground_matches BuildRunGroupMatches       { 内部依赖；分别生成真卡组与仿真组的 GroupRunPairMatches，共用 match_run_pair }
+  <- $match_run_pair MatchRunPair                     { 内部算法依赖；由三个具体匹配函数绑定，不要求调用者提供 }
 ```
 
-公共输入使用两组运行索引下的稀疏匹配表，而不是把线程维度强行拼成定长张量。`group_pair_matches.ground_truth` 与 `group_pair_matches.simulated` 各保存 $N(N-1)/2$ 个条目，键为原始 run 下标 `(i, j)`，仅保存 `i < j`。每个条目包含总体 `distance`、实际 `thread_pairs` 和两侧未匹配线程。标量距离本身只能用于选中心，不能恢复线程矩阵。
+#### `TwoGroupRunPairMatches`：两组运行的匹配结果
 
-选中心时，各组的条目填入 $N \times N$ 对称距离矩阵，对角为 0；中心仍为行和最小的原始 run，平局取最小下标。需要反向匹配关系时交换 `thread_pairs` 的 `first`、`second` 及两侧 `unmatched`，不重新求解。各 run 的线程数量可能不同，线程对成本矩阵是变长的；组内总体距离没有额外线程维。
+```viba
+TwoGroupRunPairMatches =
+    Object                               { 真卡组与仿真组各自的完整组内匹配结果 }
+  * $ground_truth GroupRunPairMatches    { 对 input.ground_truth 调用组内匹配函数所得的单个结果 }
+  * $simulated GroupRunPairMatches       { 对 input.simulated 调用组内匹配函数所得的单个结果 }
+  * { ground_truth.run_count == simulated.run_count；各结果直接保存，不套运行列表 }
+```
 
-两个中心在组内计算完成后才确定，因此公共函数接收 `MatchRunPair`，用同一规则按需计算中心间匹配。`input` 提供全部候选线程及中心特征：即使某线程未出现在任意实际匹配对中，也须保留为独立列。`group_pair_matches` 的两组条目必须完整且与 `input` 一致，否则返回输入错误；不以矩阵空位伪造距离 0。
+#### `BuildRunGroupMatches`：内部组内两两匹配
+
+```viba
+BuildRunGroupMatches =
+     GroupRunPairMatches
+  <- $runs list[AIInfraExecResult]  { 单组运行，按原始下标排列，至少两次 }
+  <- {
+       遍历 RunPairIndices 对应的全部 i 小于 j 的 run 对；
+       用 match_run_pair 生成并缓存 RunPairThreadMatch；
+       保存 run_count 与完整匹配表，返回 GroupRunPairMatches
+     }
+  <- $match_run_pair MatchRunPair   { 内部依赖；与公共双星型构造及中心匹配使用同一绑定 }
+```
 
 #### `MatchRunPair`：两次运行的线程匹配接口
 
@@ -164,18 +182,6 @@ MatchRunPair =
      }
 ```
 
-#### `RunPairThreadMatch`：一次 run 对的匹配结果
-
-```viba
-RunPairThreadMatch =
-    Object                              { 两次运行的一对一匹配及其总体距离 }
-  * $distance float                     { 0 到 1 的总体匹配距离，包括未匹配线程；双方均空为 0 }
-  * $thread_pairs list[Pair[ThreadId]]  { first 属于第一 run，second 属于第二 run；各侧线程不重复 }
-  * $unmatched_first list[ThreadId]     { 第一 run 未匹配的线程 }
-  * $unmatched_second list[ThreadId]    { 第二 run 未匹配的线程 }
-  * { 匹配线程与未匹配线程互斥，恰好覆盖各 run 的候选线程；不丢弃真实线程 }
-```
-
 #### `CustomMatcher`：自定义匹配函数
 
 ```viba
@@ -183,8 +189,8 @@ CustomMatcher =
      MatchedThreadMatrix
   <- $input MultiRun[AIInfraExecResult]  { 两组已准备的线程特征 }
   <- {
-       提供自定义 MatchRunPair，生成两组完整的 group_pair_matches；
-       调用 BuildTwoStarThreadMatrix，复用选中心、建星型与合并逻辑
+       绑定自定义 MatchRunPair，交给 BuildTwoStarThreadMatrix；
+       公共构造函数内部生成两组匹配表、选中心并合并矩阵
      }
 ```
 
@@ -471,12 +477,59 @@ import general_metrics_evaluator as evaluator
 
 ```viba
 StarThreadMatrix =
-    Object                                        { 一组 N 次运行相对组内中心的线程矩阵 }
-  * $center_run_index int                         { 本组中心 run 的原始下标，从 0 开始 }
-  * $pairwise_distances list[list[float]]         { N 乘 N 的对称匹配距离矩阵；对角为 0 }
+    Object                                        { 一组运行的两两匹配与中心星型矩阵 }
+  * $group_matches GroupRunPairMatches            { 内部生成的组内匹配表；键是 run 下标对，值含距离与线程对应 }
+  * $center_run_index RunIndex                    { 本组距离行和最小的 run 下标；平局取最小下标 }
+  * $pairwise_distances list[list[float]]         { group_matches 派生的 N 乘 N 对称距离矩阵，对角为 0 }
   * $run_thread_ids list[list[(ThreadId | nil)]]  { N 行等长；列由中心线程或未匹配的非中心线程建立 }
-  * { 中心最小化该组全部两两距离的行和；平局取最小原始 run 下标 }
-  * { 每个真实线程在本 run 行恰好出现一次；所有缺失位置为 nil，非线程 nsys 行不参与 }
+  * { 矩阵行数等于 group_matches.run_count，center_run_index 在本组范围内 }
+  * { 每个真实线程在本 run 行恰好出现一次；缺失位置为 nil，非线程 nsys 行不参与 }
+```
+
+#### `GroupRunPairMatches`：一组运行的匹配结果
+
+```viba
+GroupRunPairMatches =
+    Object                                           { 公共函数内部产生的单组两两匹配数据 }
+  * $run_count int                                   { 本组运行次数 N，至少为 2 }
+  * $matches dict[RunPairIndices, RunPairThreadMatch] { 键为组内 run 下标对；值是这两次运行的距离与线程匹配 }
+  * { 键恰好覆盖 0 <= first_run < second_run < run_count，条目数为 N(N-1)/2 }
+  * { 值的 thread_pairs 与 unmatched 分别对应键的 first_run 和 second_run }
+```
+
+#### `RunPairIndices`：组内运行下标对
+
+```viba
+RunPairIndices =
+    Object                 { 一组内两个不同 run 的有序下标，构成一条无序匹配边的规范键 }
+  * $first_run RunIndex    { 较小的组内 run 下标 }
+  * $second_run RunIndex   { 较大的组内 run 下标 }
+  * { first_run < second_run；两个下标在对应 GroupRunPairMatches 的范围内 }
+```
+
+#### `RunIndex`：运行下标
+
+```viba
+RunIndex =
+    int { 某一组运行列表内从 0 开始的非负下标；不是 process id 或 thread id }
+```
+
+`BuildTwoStarThreadMatrix` 的业务输入只有 `MultiRun[AIInfraExecResult]`。组内匹配表由 `BuildRunGroupMatches` 内部生成，结果类型是 `GroupRunPairMatches`；分别对真卡与仿真调用后得到 `TwoGroupRunPairMatches`。`ground_truth` 与 `simulated` 各保存一个完整组内结果，不使用 list 包装。调用者不再准备匹配表。
+
+`RunPairIndices` 使用 `first_run`、`second_run` 两个 `RunIndex`，明确指向组内运行列表，不是 `ThreadId`。`RunPairThreadMatch.thread_pairs` 才保存物理线程标识对。`StarThreadMatrix` 同时保存 `group_matches`、`center_run_index` 和线程矩阵，将“组内两两匹配—选中心—建立星型”的关系落实到字段。
+
+`MatchRunPair` 位于公共函数自身 hint 之后，是具体匹配方法绑定的内部算法依赖，不是用户准备的数据输入。`BuildRunGroupMatches` 和两个中心间匹配使用同一绑定。反向读取组内缓存时交换线程对和未匹配列表方向；不再次求解或伪造缺失匹配。
+
+#### `RunPairThreadMatch`：一次 run 对的匹配结果
+
+```viba
+RunPairThreadMatch =
+    Object                              { 两次运行的一对一匹配及其总体距离 }
+  * $distance float                     { 0 到 1 的总体匹配距离，包括未匹配线程；双方均空为 0 }
+  * $thread_pairs list[Pair[ThreadId]]  { first 属于第一 run，second 属于第二 run；各侧线程不重复 }
+  * $unmatched_first list[ThreadId]     { 第一 run 未匹配的线程 }
+  * $unmatched_second list[ThreadId]    { 第二 run 未匹配的线程 }
+  * { 匹配线程与未匹配线程互斥，恰好覆盖各 run 的候选线程；不丢弃真实线程 }
 ```
 
 #### `MultiRun`：多次运行数据

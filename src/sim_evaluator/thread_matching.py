@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 
 from .metrics import featurewise_gini, structural_diff
 from .rp_expr_adapter import RpExprAdapter
 from .types import (
     AIInfraExecResult,
+    BuildRunGroupMatches,
     ComparableCase,
     ComparableFeature,
     CustomMatcher,
+    GroupRunPairMatches,
     MatchedThreadMatrix,
     MatchRunPair,
     MultiRun,
     MultiSetFeature,
     Pair,
+    RunPairIndices,
     RunPairThreadMatch,
     StarThreadMatrix,
     ThreadId,
     ThreadwiseComparableCase,
+    TwoGroupRunPairMatches,
     is_valid_thread_id,
 )
 
@@ -222,9 +226,32 @@ def _validate_run_pair_match_coverage(
         )
 
 
+def build_run_group_matches(
+    runs: Sequence[AIInfraExecResult],
+    match_run_pair: MatchRunPair,
+) -> GroupRunPairMatches:
+    """Compute and cache all `i < j` intra-group pairwise matches (`BuildRunGroupMatches`)."""
+    n = len(runs)
+    if n < 2:
+        raise ValueError(f"BuildRunGroupMatches requires at least 2 runs, got {n}")
+    matches: dict[RunPairIndices, RunPairThreadMatch] = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            key = RunPairIndices(i, j)
+            match = match_run_pair(Pair(first=runs[i], second=runs[j]))
+            _validate_run_pair_match_coverage(
+                match,
+                runs[i],
+                runs[j],
+                context=f"pair ({i}, {j})",
+            )
+            matches[key] = match
+    return GroupRunPairMatches(run_count=n, matches=matches)
+
+
 def _build_star_matrix_for_group(
     runs: Sequence[AIInfraExecResult],
-    pair_matches: Mapping[tuple[int, int], RunPairThreadMatch],
+    group_matches: GroupRunPairMatches,
     *,
     group_name: str,
 ) -> tuple[
@@ -235,29 +262,22 @@ def _build_star_matrix_for_group(
     n = len(runs)
     if n < 2:
         raise ValueError(f"{group_name}: requires at least 2 runs, got {n}")
-
-    expected_keys = {(i, j) for i in range(n) for j in range(i + 1, n)}
-    actual_keys = set(pair_matches.keys())
-    if actual_keys != expected_keys:
-        missing = sorted(expected_keys - actual_keys)
-        extra = sorted(actual_keys - expected_keys)
+    if group_matches.run_count != n:
         raise ValueError(
-            f"{group_name}: group_pair_matches keys mismatch "
-            f"(missing={missing}, extra={extra})"
+            f"{group_name}: group_matches.run_count={group_matches.run_count} != {n}"
         )
 
-    dist_matrix: list[list[float]] = [[0.0] * n for _ in range(n)]
     for i in range(n):
         for j in range(i + 1, n):
-            match = pair_matches[(i, j)]
+            match = group_matches.matches[RunPairIndices(i, j)]
             _validate_run_pair_match_coverage(
                 match,
                 runs[i],
                 runs[j],
                 context=f"{group_name} pair ({i}, {j})",
             )
-            dist_matrix[i][j] = match.distance
-            dist_matrix[j][i] = match.distance
+
+    dist_matrix = group_matches.to_pairwise_distances()
 
     # Select star center minimizing symmetric distance row sum; tie-break by smallest run index
     row_sums = [math.fsum(sorted(dist_matrix[i])) for i in range(n)]
@@ -270,16 +290,13 @@ def _build_star_matrix_for_group(
 
     center_tids = list(runs[center_idx].candidate_thread_ids())
 
-    # Map center -> each other run using ONLY stored group_pair_matches (reversing when r < center)
+    # Map center -> each other run using ONLY stored group_matches (reversing when r < center)
     center_to_other: dict[int, dict[ThreadId, ThreadId]] = {}
     unmatched_other: dict[int, tuple[ThreadId, ...]] = {}
     for r in range(n):
         if r == center_idx:
             continue
-        if center_idx < r:
-            m = pair_matches[(center_idx, r)]
-        else:
-            m = pair_matches[(r, center_idx)].reversed()
+        m = group_matches.get_oriented(center_idx, r)
         center_to_other[r] = {p.first: p.second for p in m.thread_pairs}
         unmatched_other[r] = tuple(sorted(m.unmatched_second))
 
@@ -309,6 +326,7 @@ def _build_star_matrix_for_group(
         for row_idx in range(n)
     )
     star = StarThreadMatrix(
+        group_matches=group_matches,
         center_run_index=center_idx,
         pairwise_distances=dist_matrix,
         run_thread_ids=run_rows,
@@ -318,13 +336,18 @@ def _build_star_matrix_for_group(
 
 def build_two_star_thread_matrix(
     input_runs: MultiRun[AIInfraExecResult],
-    group_pair_matches: MultiRun[Mapping[tuple[int, int], RunPairThreadMatch]],
+    *,
     match_run_pair: MatchRunPair,
+    build_group_matches: BuildRunGroupMatches | None = None,
 ) -> MatchedThreadMatrix:
-    """Common two-star matrix constructor (`BuildTwoStarThreadMatrix`).
+    """Common two-star matrix constructor (`BuildTwoStarThreadMatrix`, rev3186).
 
-    1. Builds independent `StarThreadMatrix` for ground_truth and simulated from stored
-       group pairwise matches (selecting each star center by minimum distance row sum).
+    Takes `input_runs` as its sole business input; internally computes
+    `TwoGroupRunPairMatches` via `build_group_matches` (default `build_run_group_matches`)
+    and shares the same `match_run_pair` binding for center-to-center alignment:
+
+    1. Builds independent `StarThreadMatrix` (including `group_matches`) for ground_truth
+       and simulated, selecting each star center by minimum distance row sum.
     2. Matches the two chosen star centers via `match_run_pair`.
     3. Merges ONLY matched center columns; retains unmatched center columns and all
        non-center independent columns in canonical deterministic order:
@@ -339,20 +362,21 @@ def build_two_star_thread_matrix(
         raise ValueError(
             f"BuildTwoStarThreadMatrix requires equal group sizes N >= 2, got {n_gt} and {n_sim}"
         )
-    if len(group_pair_matches.ground_truth) != 1 or len(group_pair_matches.simulated) != 1:
-        raise ValueError(
-            "group_pair_matches must hold one pair-match dict per group "
-            "(MultiRun([gt_dict], [sim_dict]))"
-        )
+
+    group_builder = build_group_matches or build_run_group_matches
+    two_group = TwoGroupRunPairMatches(
+        ground_truth=group_builder(input_runs.ground_truth, match_run_pair),
+        simulated=group_builder(input_runs.simulated, match_run_pair),
+    )
 
     gt_star, gt_center_cols, gt_indep = _build_star_matrix_for_group(
         input_runs.ground_truth,
-        group_pair_matches.ground_truth[0],
+        two_group.ground_truth,
         group_name="ground_truth",
     )
     sim_star, sim_center_cols, sim_indep = _build_star_matrix_for_group(
         input_runs.simulated,
-        group_pair_matches.simulated[0],
+        two_group.simulated,
         group_name="simulated",
     )
 
@@ -416,24 +440,6 @@ def build_two_star_thread_matrix(
     )
 
 
-def _compute_all_group_pair_matches(
-    input_runs: MultiRun[AIInfraExecResult],
-    match_run_pair: MatchRunPair,
-) -> MultiRun[Mapping[tuple[int, int], RunPairThreadMatch]]:
-    n = len(input_runs.ground_truth)
-    gt_matches: dict[tuple[int, int], RunPairThreadMatch] = {}
-    sim_matches: dict[tuple[int, int], RunPairThreadMatch] = {}
-    for i in range(n):
-        for j in range(i + 1, n):
-            gt_matches[(i, j)] = match_run_pair(
-                Pair(first=input_runs.ground_truth[i], second=input_runs.ground_truth[j])
-            )
-            sim_matches[(i, j)] = match_run_pair(
-                Pair(first=input_runs.simulated[i], second=input_runs.simulated[j])
-            )
-    return MultiRun(ground_truth=[gt_matches], simulated=[sim_matches])
-
-
 def _require_callwatch_thread(
     run: AIInfraExecResult,
     tid: ThreadId,
@@ -482,8 +488,7 @@ def match_thread_by_stack_set(
         return featurewise_gini((pair.first.value, pair.second.value)).value
 
     pair_matcher = make_run_pair_matcher(_cost)
-    group_matches = _compute_all_group_pair_matches(input_runs, pair_matcher)
-    return build_two_star_thread_matrix(input_runs, group_matches, pair_matcher)
+    return build_two_star_thread_matrix(input_runs, match_run_pair=pair_matcher)
 
 
 def match_thread_by_stack_seq(
@@ -504,8 +509,7 @@ def match_thread_by_stack_seq(
         return structural_diff((seq_a, seq_b), adapter=rp_expr_adapter).value
 
     pair_matcher = make_run_pair_matcher(_cost)
-    group_matches = _compute_all_group_pair_matches(input_runs, pair_matcher)
-    return build_two_star_thread_matrix(input_runs, group_matches, pair_matcher)
+    return build_two_star_thread_matrix(input_runs, match_run_pair=pair_matcher)
 
 
 def match_thread_by_nsys_timeline(
@@ -526,8 +530,7 @@ def match_thread_by_nsys_timeline(
         return structural_diff((seq_a, seq_b), adapter=rp_expr_adapter).value
 
     pair_matcher = make_run_pair_matcher(_cost)
-    group_matches = _compute_all_group_pair_matches(input_runs, pair_matcher)
-    return build_two_star_thread_matrix(input_runs, group_matches, pair_matcher)
+    return build_two_star_thread_matrix(input_runs, match_run_pair=pair_matcher)
 
 
 def validate_star_thread_matrix(
@@ -540,6 +543,15 @@ def validate_star_thread_matrix(
     n = len(runs)
     if not isinstance(star, StarThreadMatrix):
         raise TypeError(f"{group_name}: expected StarThreadMatrix, got {type(star).__name__}")
+    if not isinstance(star.group_matches, GroupRunPairMatches):
+        raise TypeError(
+            f"{group_name}: star.group_matches must be GroupRunPairMatches, "
+            f"got {type(star.group_matches).__name__}"
+        )
+    if star.group_matches.run_count != n:
+        raise ValueError(
+            f"{group_name}: group_matches.run_count={star.group_matches.run_count} != {n}"
+        )
     if star.center_run_index < 0 or star.center_run_index >= n:
         raise ValueError(
             f"{group_name}: center_run_index {star.center_run_index} out of range [0, {n})"
@@ -567,9 +579,21 @@ def validate_star_thread_matrix(
             )
     for i in range(n):
         for j in range(i + 1, n):
+            pair_match = star.group_matches.matches[RunPairIndices(i, j)]
+            _validate_run_pair_match_coverage(
+                pair_match,
+                runs[i],
+                runs[j],
+                context=f"{group_name}.group_matches ({i}, {j})",
+            )
             if abs(star.pairwise_distances[i][j] - star.pairwise_distances[j][i]) > _DIST_TOL:
                 raise ValueError(
                     f"{group_name}: pairwise_distances not symmetric at ({i}, {j})"
+                )
+            if abs(star.pairwise_distances[i][j] - pair_match.distance) > _DIST_TOL:
+                raise ValueError(
+                    f"{group_name}: pairwise_distances[{i}][{j}]={star.pairwise_distances[i][j]} "
+                    f"!= group_matches distance {pair_match.distance}"
                 )
 
     row_sums = [math.fsum(sorted(star.pairwise_distances[i])) for i in range(n)]
