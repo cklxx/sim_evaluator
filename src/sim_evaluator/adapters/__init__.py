@@ -1,23 +1,11 @@
-"""Data adapters and default feature extractors for callwatch, nsys, and code_diff."""
+"""Data preparation adapters for callwatch and nsys traces."""
 
 from .callwatch import (
     DEFAULT_STACK_SEPARATOR,
     ParsedCallwatchReport,
-    extract_callwatch_call_order_feature,
-    extract_callwatch_stack_feature,
+    load_callwatch_data,
     parse_callwatch_report,
     resolve_extra_data_path,
-)
-from .code_diff import (
-    PairDiffResolver,
-    calc_executed_code_line_difference,
-    compute_code_diff_distance,
-    count_code_diff_added_deleted_lines,
-    count_repomix_source_lines,
-    extract_executed_code_diff_feature,
-    extract_executed_code_diff_line_count_feature,
-    make_executed_code_diff_metric,
-    parse_code_diff_changed_lines,
 )
 from .nsys import (
     CANONICAL_CUDA_RUNTIME_APIS,
@@ -26,13 +14,13 @@ from .nsys import (
     NsysThreadTimelines,
     canonicalize_cuda_api_name,
     export_nsys_rep_to_sqlite,
-    extract_nsys_structure_feature,
+    load_nsys_data,
     load_nsys_timelines,
-    make_nsys_structure_extractor,
     parse_metaops_jsonl_trace,
     parse_nsys_sqlite_canonical_cuda,
     parse_nsys_sqlite_threads,
     parse_nsys_timeline_json,
+    prepare_exec_result_from_files,
 )
 
 __all__ = [
@@ -40,28 +28,18 @@ __all__ = [
     "DEFAULT_STACK_SEPARATOR",
     "NsysParseMode",
     "NsysThreadTimelines",
-    "PairDiffResolver",
     "ParsedCallwatchReport",
     "VALID_NSYS_PARSE_MODES",
-    "calc_executed_code_line_difference",
     "canonicalize_cuda_api_name",
-    "compute_code_diff_distance",
-    "count_code_diff_added_deleted_lines",
-    "count_repomix_source_lines",
     "export_nsys_rep_to_sqlite",
-    "extract_callwatch_call_order_feature",
-    "extract_callwatch_stack_feature",
-    "extract_executed_code_diff_feature",
-    "extract_executed_code_diff_line_count_feature",
-    "extract_nsys_structure_feature",
+    "load_callwatch_data",
+    "load_nsys_data",
     "load_nsys_timelines",
-    "make_executed_code_diff_metric",
-    "make_nsys_structure_extractor",
     "parse_callwatch_report",
-    "parse_code_diff_changed_lines",
     "parse_metaops_jsonl_trace",
     "parse_nsys_sqlite_canonical_cuda",
     "parse_nsys_sqlite_threads",
     "parse_nsys_timeline_json",
+    "prepare_exec_result_from_files",
     "resolve_extra_data_path",
 ]

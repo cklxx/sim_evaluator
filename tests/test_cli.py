@@ -27,36 +27,37 @@ def test_cli_runs_sample_input_successfully(capsys: pytest.CaptureFixture[str]) 
         "callwatch_stack_distance",
         "callwatch_call_order_distance",
         "nsys_structure_distance",
-        "executed_code_line_difference",
     ]
-    assert report["spec"]["weights"] == [0.25, 0.25, 0.25, 0.25]
+    assert report["spec"]["weights"] == [0.4, 0.3, 0.3]
 
     metrics = report["metrics"]
     assert set(metrics.keys()) == set(report["spec"]["metric_ids"])
-    # sim_0 matches gt_0 identically across all 4 metrics -> best_value == 0.0, total == 0.0
+    # sim_0 matches gt_0 identically across both matched threads -> best_value == 0.0, total == 0.0
     for mid in report["spec"]["metric_ids"]:
         assert metrics[mid]["ground_truth_value"]["value"] == 0.0
         assert metrics[mid]["comparison_runs"][0]["best_value"]["value"] == 0.0
         assert metrics[mid]["comparison_runs"][0]["ground_truth_index"] == 0
+        assert len(metrics[mid]["comparison_runs"][0]["candidate_thread_values"]) == 2
+        assert len(metrics[mid]["ground_truth_thread_values"]) == 2
+        assert metrics[mid]["matched_threads"]["ground_truth_star"]["center_run_index"] == 0
         assert metrics[mid]["comparison_statistics"]["count"] == 2
         assert metrics[mid]["ground_truth_scalar_mean"] is None
         assert metrics[mid]["simulated_scalar_mean"] is None
 
-    # sim_1 differs in callwatch stack counts, nsys sequence length, and code_diff -> total > 0
+    # sim_1 differs in thread 0 stack count, stack order, and nsys length -> total > 0
     totals = metrics["callwatch_stack_distance"]["comparison_total_scores"]["values"]
     assert len(totals) == 2
     assert totals[0] == 0.0
     assert totals[1] > 0.0
 
 
-def test_cli_returns_nonzero_and_error_json_on_missing_file(
+def test_cli_returns_nonzero_and_error_json_on_invalid_input(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     bad_json = tmp_path / "bad_input.json"
     bad_json.write_text(
         json.dumps(
             {
-                "extra_data_root_dir": str(tmp_path),
                 "spec": {
                     "metric_ids": ["callwatch_stack_distance"],
                     "weights": [1.0],
@@ -64,26 +65,29 @@ def test_cli_returns_nonzero_and_error_json_on_missing_file(
                 "result": {
                     "ground_truth": [
                         {
-                            "callwatch": {"relative_file_path": "missing_0.json"},
-                            "nsys": {"relative_file_path": "gt_0.nsys.json"},
-                            "no_code_diff": None,
+                            "callwatch": {
+                                "thread_id2stack_sets": {
+                                    "1:1": {
+                                        "stack_counts": {"a": 2},
+                                        "stack_seq": ["a"],  # violates counts == seq invariant!
+                                    }
+                                }
+                            },
+                            "nsys": {"row2timeline_data": {}},
                         },
                         {
-                            "callwatch": {"relative_file_path": "missing_1.json"},
-                            "nsys": {"relative_file_path": "gt_1.nsys.json"},
-                            "no_code_diff": None,
+                            "callwatch": {"thread_id2stack_sets": {}},
+                            "nsys": {"row2timeline_data": {}},
                         },
                     ],
                     "simulated": [
                         {
-                            "callwatch": {"relative_file_path": "sim_0.json"},
-                            "nsys": {"relative_file_path": "sim_0.nsys.json"},
-                            "no_code_diff": None,
+                            "callwatch": {"thread_id2stack_sets": {}},
+                            "nsys": {"row2timeline_data": {}},
                         },
                         {
-                            "callwatch": {"relative_file_path": "sim_1.json"},
-                            "nsys": {"relative_file_path": "sim_1.nsys.json"},
-                            "no_code_diff": None,
+                            "callwatch": {"thread_id2stack_sets": {}},
+                            "nsys": {"row2timeline_data": {}},
                         },
                     ],
                 },

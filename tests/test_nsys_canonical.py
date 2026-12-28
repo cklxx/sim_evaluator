@@ -15,7 +15,7 @@ from sim_evaluator.adapters.nsys import (
     load_nsys_timelines,
     parse_nsys_sqlite_canonical_cuda,
 )
-from sim_evaluator.cli import run_from_json
+from sim_evaluator.cli import run_from_dir
 from sim_evaluator.metrics import structural_diff
 from sim_evaluator.rp_expr_adapter import is_rp_expr_available
 
@@ -268,52 +268,12 @@ def test_cli_end_to_end_canonical_cuda_mode(tmp_path: Path) -> None:
     _build_zero_gpu_nvtx_sqlite(data_dir / "sim_0.sqlite", pid=2001, autograd_tid=2051)
     _build_zero_gpu_nvtx_sqlite(data_dir / "sim_1.sqlite", pid=2002, autograd_tid=2052)
 
-    req = {
-        "extra_data_root_dir": "data",
-        "nsys_mode": "canonical_cuda",
-        "nsys_thread_name": "cuda_runtime",
-        "spec": {
-            "metric_ids": [
-                "callwatch_stack_distance",
-                "callwatch_call_order_distance",
-                "nsys_structure_distance",
-                "executed_code_line_difference",
-            ],
-            "weights": [0.25, 0.25, 0.25, 0.25],
-        },
-        "result": {
-            "ground_truth": [
-                {
-                    "callwatch": {"relative_file_path": "gt_0_cw.json"},
-                    "nsys": {"relative_file_path": "gt_0.sqlite"},
-                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
-                },
-                {
-                    "callwatch": {"relative_file_path": "gt_1_cw.json"},
-                    "nsys": {"relative_file_path": "gt_1.sqlite"},
-                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
-                },
-            ],
-            "simulated": [
-                {
-                    "callwatch": {"relative_file_path": "sim_0_cw.json"},
-                    "nsys": {"relative_file_path": "sim_0.sqlite"},
-                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
-                },
-                {
-                    "callwatch": {"relative_file_path": "sim_1_cw.json"},
-                    "nsys": {"relative_file_path": "sim_1.sqlite"},
-                    "code_diff": {"code_diff": "", "repomix_line_count": 100},
-                },
-            ],
-        },
-    }
-    req_path = tmp_path / "req.json"
-    req_path.write_text(json.dumps(req), encoding="utf-8")
-
-    outcome = run_from_json(req_path)
+    outcome = run_from_dir(data_dir, nsys_mode="canonical_cuda")
     assert outcome.is_ok
     report = outcome.report
     assert report is not None
-    assert report.metrics["nsys_structure_distance"].comparison_statistics.mean.value == 0.0
-    assert report.metrics["nsys_structure_distance"].comparison_total_scores.mean == 0.0
+    nsys_me = report.metrics["nsys_structure_distance"]
+    # Both main and autograd threads aligned across different PIDs/TIDs -> K = 2, distance = 0.0!
+    assert nsys_me.matched_threads.num_columns == 2
+    assert nsys_me.comparison_statistics.mean.value == 0.0
+    assert nsys_me.comparison_total_scores.mean == 0.0

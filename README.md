@@ -1,28 +1,26 @@
 # sim_evaluator
 
-AI Infra 仿真通用评估器的独立 Python 实现。本仓库仅包含与具体业务目标无关的确定性通用评估核心，不依赖 GPU，不依赖 LLM judge，不包含仿真运行时或业务权重。
+AI Infra 仿真通用评估器的独立 Python 实现。本仓库仅包含与具体业务目标无关的确定性通用评估核心，按物理线程 `(pid, tid)` 组织特征并通过双星型线程匹配对齐多次运行，不依赖 GPU，不依赖 LLM judge，不包含仿真运行时或业务权重。
 
 - 形式化契约与公式：[docs/general-metrics-evaluator.md](docs/general-metrics-evaluator.md)
 - AI Agent 评估与自动截图规范：[AGENTS.md](AGENTS.md)
+
+## 三项通用指标
+
+| 指标名 | MetricId | Tag | 语义摘要 |
+| --- | --- | --- | --- |
+| 调用栈差异 | `callwatch_stack_distance` | `distance` | `FeaturewiseGini` 逐调用栈等权比较出现与次数 |
+| 调用顺序差异 | `callwatch_call_order_distance` | `distance` | `StructuralDiff` 联合折叠后比较完整调用序列模式及次数 |
+| 执行事件结构差异 | `nsys_structure_distance` | `distance` | `StructuralDiff` 比较各物理线程的底层执行事件序列结构及次数 |
 
 ## 能力范围
 
 | 模块 | 覆盖内容 |
 | --- | --- |
-| 类型与校验 | `AIInfraSimResult`、`ExecutedCodeDiffData`、`EvaluatorSpec`、`CompareCase`、`ComparableFeature`、`MetricValue`、`ValidateEvaluationInputs` |
-| 内置指标 | `FeaturewiseGini`、`StructuralDiff`、`ScalarMean`、`ScalarStddev`、`ScalarCV`、同 tag 校验 `Dot` |
-| 评估编排 | 整组本征波动、逐参考择优、平局最小索引、$N$ 次统计、全指标同 tag 点积、严格失败传播 |
-| 数据适配器 | `callwatch/1` JSON、`nsys-timeline/1` JSON、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)`、归一化代码改动比例（`code_diff` + `repomix_line_count`） |
-| 易用与可视化 | `from-dir` 目录自动发现、Markdown 汇总表输出、`perfetto` 双轨 `.json.gz` 导出 |
-
-## 四项通用指标
-
-| 指标名 | MetricId | Tag | 语义摘要 |
-| --- | --- | --- | --- |
-| 调用栈差异 | `callwatch_stack_distance` | `distance` | `FeaturewiseGini` 逐调用栈等权比较出现与次数 |
-| 调用顺序差异 | `callwatch_call_order_distance` | `distance` | `StructuralDiff` 联合折叠后比较有序调用模式及次数 |
-| 执行事件结构差异 | `nsys_structure_distance` | `distance` | `StructuralDiff` 比较底层执行事件结构特征及次数 |
-| 执行代码改动比例 | `executed_code_line_difference` | `distance` | $(A + D) / (L_{gt} + L_{sim})$，新增删除行除以两侧 repomix 源码总行数 |
+| 线程特征模型 | `MultiRun[AIInfraExecResult]`、`CallwatchData`（`stack_counts` + 完整 `stack_seq`）、`NsysData`（`NsysRowId` 区分 `$thread_id` 与 `$raw_row_uid`） |
+| 双星型线程匹配 | 匈牙利/KM 最大基数最小成本匹配、`MatchThreadByStackSet`（默认）、`MatchThreadByStackSeq`、`MatchThreadByNsysTimeline`、`BuildTwoStarThreadMatrix`、`CustomMatcher` |
+| 缺失与聚合规则 | 线程级 `nil` 缺失计分（`distance=1` / `similarity=0`）、先线程等权平均再跨参考 run 择优、同 tag 校验 `Dot`、严格失败传播 |
+| 准备与可视化工具 | `callwatch/1`、`.nsys-rep` / `.sqlite`、`metaops` `.jsonl(.gz)` 线程特征准备、`from-dir` 目录一键评估、Markdown 报表、`perfetto` 双轨导出 |
 
 ## 安装
 
@@ -38,9 +36,22 @@ pip install -e ".[rp-expr,dev]"
 
 ## 快速开始
 
-### 1. 目录一键评估（推荐）
+### 1. 运行预准备线程特征 JSON
 
-将采集得到的 `gt_0..N-1`（Real GPU）与 `sim_0..N-1`（Zero-GPU）文件放入同一目录，无需手写 JSON：
+```bash
+# 运行内置多进程/多线程示例（JSON 输出）
+sim-evaluator examples/sample_input.json
+
+# 输出为 Markdown 报表
+sim-evaluator examples/sample_input.json --format markdown
+
+# 指定 nsys 指标使用 timeline 匹配器
+sim-evaluator examples/sample_input.json --nsys-matcher MatchThreadByNsysTimeline
+```
+
+### 2. 目录一键准备与评估（`from-dir`）
+
+将采集得到的 `gt_0..N-1`（Real GPU）与 `sim_0..N-1`（Zero-GPU）`callwatch` 与 `nsys` 产物放入同一目录，自动准备按 `(pid, tid)` 组织的线程特征并完成评估：
 
 ```bash
 sim-evaluator from-dir ./eval_bundle \
@@ -50,14 +61,11 @@ sim-evaluator from-dir ./eval_bundle \
   --output ./eval_bundle/report.md
 ```
 
-支持的文件后缀自动识别：
+支持的文件后缀：
 - Callwatch：`*_cw.json`、`*_callwatch.json`、`*.callwatch.json`
 - NSYS / CUDA Trace：`*.nsys-rep`、`*.sqlite`、`*_nsys.json`、`*.jsonl`、`*.jsonl.gz`
-- 可选代码差异与篇幅：`*.diff`、`*.patch`、`*_repomix.{txt,md,xml}`（或 `--repomix-lines` / `--no-code-diff`）
 
-### 2. 导出 Perfetto 双轨对比 Trace
-
-将 Real GPU 与 Zero-GPU 轨迹对齐导出为单份 `.json.gz`，直接在 [ui.perfetto.dev](https://ui.perfetto.dev) 中对比查看：
+### 3. 导出 Perfetto 双轨对比 Trace
 
 ```bash
 # 全量对比
@@ -69,35 +77,15 @@ sim-evaluator perfetto eval_bundle/gt_0.nsys-rep eval_bundle/sim_0.nsys-rep \
   -o eval_bundle/perfetto_zoom.json.gz --zoom-start 1000 --zoom-count 140
 ```
 
-### 3. 标准请求 JSON 入口
+成功时退出码为 `0`；任一校验、线程匹配、特征缺失或指标计算失败时返回非零退出码并明确报错，不输出部分总分。
 
-```bash
-# 运行内置合成示例（JSON 输出）
-sim-evaluator examples/sample_input.json
-
-# 输出为 Markdown 报告
-sim-evaluator examples/sample_input.json --format markdown
-
-# 指定 canonical_cuda 模式对比真实 .nsys-rep / SQLite
-sim-evaluator request.json --nsys-mode canonical_cuda --nsys-thread cuda_runtime
-```
-
-成功时退出码为 `0`；任一校验、提取或必需指标失败时返回非零退出码并明确报错，不输出部分总分。
-
-## NSYS 解析模式
-
-`nsys` 适配器支持 `.json`（`nsys-timeline/1`）、`.jsonl(.gz)`（`METAOPS_CUDA_TRACE_LOG`）、`.sqlite` 与 `.nsys-rep`（自动调用 `nsys export --type=sqlite` 并复用最新同名缓存）：
-
-- **`raw_threads`（默认）**：按 `(pid, tid)` 严格分线程解析，禁止跨线程合并。
-- **`canonical_cuda`**：面向 Real GPU（CUPTI）与 Zero-GPU（NVTX / MetaOps）跨端对齐，规范化 CUDA Runtime API 后缀，剥离闭源库内部子调用，输出 `main`、`autograd` 与 `cuda_runtime` 逻辑轨迹。
-
-## 输入约束摘要
+## 核心契约摘要
 
 - `ground_truth` 与 `simulated` 等长且 $N \ge 2$。
-- 全部 $2N$ 次运行的 `callwatch` 与 `nsys` 相对路径均互不相同，且位于 `extra_data_root_dir` 之下。
-- `AIInfraExecResult` 的代码差异采用 `OptExecutedCodeDiffMixin`：`code_diff: {"code_diff": str, "repomix_line_count": int}` 或 `no_code_diff: null`（参与 `executed_code_line_difference` 时须提供 `ExecutedCodeDiffData`）。
-- `spec.metric_ids` 非空、无重复；`spec.weights` 非负有限且和为 `1.0`；参与 `Dot` 的全部 `MetricValue` 必须同 tag，禁止混合 tag。
-- `MetricValue` 的四个 tag 为：`distance`、`similarity`、`bigger_is_better`、`smaller_is_better`（仅 `distance` 与 `similarity` 限定在 `[0, 1]`）。
+- 每条线程的 `CallwatchThreadData.stack_seq` 保留重复与原始顺序，且各项出现次数与 `stack_counts` 严格一致。
+- `NsysData.row2timeline_data` 中仅 `$thread_id` 行参与匹配与线程平均，`$raw_row_uid` 非线程行仅保留为参考数据。
+- 双星型线程匹配在真卡组与仿真组内各自按距离矩阵行和最小选中心（平局取最小 run 下标），再匹配两中心并合并对应列；未匹配中心列与非中心独立列均保留为独立列，不静默丢弃。
+- 仿真对比先对每个参考 run 的有效线程列等权平均形成 run 候选，再在 $N$ 个参考 run 间按 tag 择优；`Dot` 要求全部参与指标同 tag（`distance`、`similarity`、`bigger_is_better`、`smaller_is_better`），禁止混合 tag。
 
 ## 测试与静态检查
 

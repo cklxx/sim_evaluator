@@ -1,11 +1,12 @@
 # AGENTS.md — `sim_evaluator` Agent Guide
 
-本文件面向协同开发与自动出报告的 AI Agent，约定 `sim_evaluator` 的标准评估链路、`metaops` 采集规范、Perfetto 自动化截图流水线及文档输出标准。
+本文件面向协同开发与自动出报告的 AI Agent，约定 `sim_evaluator` 的三指标双星型线程对齐评估链路、`metaops` 采集规范、Perfetto 自动化截图流水线及文档输出标准。
 
 ## 1. 仓库边界与定位
 
-- `sim_evaluator` 只负责确定性通用评估与可视化 Trace 导出，不依赖 GPU，不包含 LLM judge 或业务权重。
-- 与 Zero-GPU 仿真运行时 [`cklxx/metaops`](https://github.com/cklxx/metaops) 分层协作：`metaops` 负责采集 Real GPU 与 Zero-GPU 双端数据，`sim_evaluator` 负责评分、Markdown 报表和 Perfetto 对比轨迹。
+- `sim_evaluator` 负责确定性通用评估（`callwatch_stack_distance`、`callwatch_call_order_distance`、`nsys_structure_distance`）与 Perfetto 双轨 Trace 导出，不依赖 GPU，不包含 LLM judge 或业务权重。
+- 核心入口 `evaluate_general_metrics(result, spec, methods)` 接收按 `ThreadId = (pid, tid)` 预准备好的 `MultiRun[AIInfraExecResult]`，通过双星型线程匹配对齐各 run 线程后再计算距离。
+- 与 Zero-GPU 仿真运行时 [`cklxx/metaops`](https://github.com/cklxx/metaops) 分层协作：`metaops` 负责采集 Real GPU 与 Zero-GPU 双端数据，`sim_evaluator` 负责线程准备、双星型匹配、三指标评分、Markdown 报表与 Perfetto 导出。
 
 ## 2. 一键评估工作流
 
@@ -23,7 +24,7 @@ eval_bundle/
 └── sim_1.nsys-rep
 ```
 
-一条命令完成自动发现、四维白盒评分与 Markdown 报告输出：
+一条命令完成线程特征准备、双星型匹配、三项白盒评分、预准备请求 JSON 持久化与 Markdown 报告输出：
 
 ```bash
 sim-evaluator from-dir ./eval_bundle \
@@ -33,7 +34,8 @@ sim-evaluator from-dir ./eval_bundle \
   --output ./eval_bundle/report.md
 ```
 
-输出为二进制 `.nsys-rep` / `.sqlite` / `.jsonl.gz` 时，`from-dir` 自动启用 `--nsys-mode canonical_cuda` 与 `--nsys-thread cuda_runtime`。
+- 默认匹配器为 `MatchThreadByStackSet`；需要按 `nsys` 线程时间线独立对齐时可传 `--nsys-matcher MatchThreadByNsysTimeline`。
+- 导出的 `request.json` 已包含完整的 `thread_id2stack_sets` 与 `row2timeline_data`，可直接跨机运行 `sim-evaluator request.json --format markdown`。
 
 ## 3. 采集铁律（协同 `metaops`）
 
@@ -50,7 +52,7 @@ sim-evaluator from-dir ./eval_bundle \
    ```
 2. **Real GPU `nsys` 必须开启 `cublas,cudnn` 轨迹**：`nsys profile -t cuda,nvtx,cublas,cudnn ...`，确保闭源库区间被正确标记并由 `canonical_cuda` 剥离，避免与 Zero-GPU 产生虚假 `cudaLaunchKernel` 差异。
 3. **`callwatch` 目录隔离**：`--allowed-dirs` 仅包含用户业务代码目录，严禁包含 `metaops/src`；否则会录入仿真器控制面栈帧，造成 `callwatch` 调用栈距离失真。
-4. **样本数要求**：Real GPU 与 Zero-GPU 各至少完整采集 $N \ge 2$ 次独立运行，用于量化组内本征波动。
+4. **样本数要求**：Real GPU 与 Zero-GPU 各至少完整采集 $N \ge 2$ 次独立运行，用于量化组内本征波动与双星型中心选择。
 
 ## 4. 自动化 Perfetto 截图流水线
 

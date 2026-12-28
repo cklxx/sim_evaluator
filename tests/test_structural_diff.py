@@ -11,18 +11,18 @@ import pytest
 
 from sim_evaluator import (
     AIInfraExecResult,
-    AIInfraSimResult,
     CallwatchData,
+    CallwatchThreadData,
     ComparableFeature,
-    CompareCase,
     EvaluatorMethods,
     EvaluatorSpec,
-    GTAndSim,
     LixinqiRpExprAdapter,
     MetricFunction,
     MetricValue,
+    MultiRun,
     MultiSetFeature,
     NsysData,
+    NsysRowId,
     RpExprUnavailableError,
     SeqFeature,
     evaluate_general_metrics,
@@ -163,44 +163,33 @@ class TestIsolatedAdapterBehavior:
         with pytest.raises(RpExprUnavailableError):
             structural_diff([("a", "b"), ("a", "b")])
 
-        # Also verify EvaluateGeneralMetrics surfaces error instead of faking a score
-        def seq_extractor(
-            case: CompareCase[AIInfraExecResult], _root: str
-        ) -> CompareCase[ComparableFeature]:
-            if case.tag == "ground_truths":
-                return CompareCase.ground_truths(
-                    [ComparableFeature.seq_feature(("a", "b")) for _ in case.as_group()]
-                )
-            if case.tag == "simulated":
-                return CompareCase.simulated(
-                    [ComparableFeature.seq_feature(("a", "b")) for _ in case.as_group()]
-                )
-            pair = case.as_gt_and_sim()
-            return CompareCase.gt_and_sim(
-                GTAndSim(
-                    ground_truth=[
-                        ComparableFeature.seq_feature(("a", "b")) for _ in pair.ground_truth
-                    ],
-                    compared=ComparableFeature.seq_feature(("a", "b")),
-                )
-            )
-
         methods = EvaluatorMethods(
-            {"seq_metric": MetricFunction(extractor=seq_extractor, calc_metric="StructuralDiff")}
+            {
+                "seq_metric": MetricFunction(
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric="StructuralDiff",
+                    feature_getter=lambda _r, _t: ComparableFeature.seq_feature(("a", "b")),
+                )
+            }
         )
         runs_gt = [
-            AIInfraExecResult(CallwatchData(f"gt_{i}.json"), NsysData(f"gt_{i}.nsys.json"), None)
+            AIInfraExecResult(
+                CallwatchData({(10 + i, 10 + i): CallwatchThreadData.from_stack_seq(["a", "b"])}),
+                NsysData({NsysRowId.thread_id(10 + i, 10 + i): ["a", "b"]}),
+            )
             for i in range(2)
         ]
         runs_sim = [
-            AIInfraExecResult(CallwatchData(f"sim_{i}.json"), NsysData(f"sim_{i}.nsys.json"), None)
+            AIInfraExecResult(
+                CallwatchData({(20 + i, 20 + i): CallwatchThreadData.from_stack_seq(["a", "b"])}),
+                NsysData({NsysRowId.thread_id(20 + i, 20 + i): ["a", "b"]}),
+            )
             for i in range(2)
         ]
         outcome = evaluate_general_metrics(
-            result=AIInfraSimResult(ground_truth=runs_gt, simulated=runs_sim),
+            result=MultiRun(ground_truth=runs_gt, simulated=runs_sim),
             spec=EvaluatorSpec(metric_ids=["seq_metric"], weights=[1.0]),
             methods=methods,
-            extra_data_root_dir=".",
         )
         assert not outcome.is_ok
         assert outcome.error is not None

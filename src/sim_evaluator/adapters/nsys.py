@@ -1,10 +1,8 @@
-"""Thread-aware NSYS timeline parser and feature extractor.
+"""Thread-aware NSYS timeline parser and `NsysData` preparation adapter.
 
-Respects the thread-matching constraint documented in the design notes:
-unrelated threads are NEVER merged into one arbitrary global event sequence in
-``raw_threads`` mode. For real GPU CUPTI vs Zero-GPU NVTX comparison,
-``canonical_cuda`` mode normalizes CUDA Runtime API names across both capture
-mechanisms and strips closed-source library internals (cuBLAS/cuDNN/NCCL).
+Partitions events strictly by `(pid, tid)` (`NsysRowId.thread_id(pid, tid)`), never merging
+unrelated threads. Supports `.json` (prepared `NsysData` or `nsys-timeline/1`), `.jsonl(.gz)`
+(`METAOPS_CUDA_TRACE_LOG`), `.sqlite`, and `.nsys-rep` (auto-exported via `nsys`).
 """
 
 from __future__ import annotations
@@ -23,13 +21,15 @@ from typing import Any, Literal
 
 from ..types import (
     AIInfraExecResult,
-    ComparableFeature,
-    CompareCase,
-    ExtractFeature,
-    flatten_compare_case,
-    unflatten_compare_case,
+    CallwatchData,
+    CallwatchThreadData,
+    NsysData,
+    NsysRowId,
+    ThreadId,
+    is_strict_int,
+    parse_thread_id,
 )
-from .callwatch import resolve_extra_data_path
+from .callwatch import parse_callwatch_report
 
 NsysParseMode = Literal["raw_threads", "canonical_cuda"]
 VALID_NSYS_PARSE_MODES: frozenset[str] = frozenset({"raw_threads", "canonical_cuda"})
@@ -135,10 +135,12 @@ def export_nsys_rep_to_sqlite(
 
 @dataclass(frozen=True)
 class NsysThreadTimelines:
-    """Per-thread ordered event sequences extracted from a normalized JSON or SQLite trace."""
+    """Per-thread ordered event sequences extracted from a JSON, JSONL, or SQLite trace."""
 
     source: str
     threads: dict[str, tuple[str, ...]]
+    thread_ids: dict[ThreadId, tuple[str, ...]] | None = None
+    raw_rows: dict[int, tuple[str, ...]] | None = None
 
     def select_thread(self, thread_name: str | None = None) -> tuple[str, ...]:
         """Select one logical thread's event sequence without merging unrelated threads."""
@@ -161,21 +163,52 @@ class NsysThreadTimelines:
             f"(refusing to merge unrelated threads): {available}"
         )
 
+    def to_nsys_data(self) -> NsysData:
+        """Convert to prepared `NsysData` preserving physical `(pid, tid)` and raw rows."""
+        rows: dict[NsysRowId, tuple[str, ...]] = {}
+        if self.thread_ids is not None:
+            for tid, seq in self.thread_ids.items():
+                rows[NsysRowId.from_thread_id(tid)] = seq
+        else:
+            for idx, name in enumerate(sorted(self.threads)):
+                try:
+                    tid = parse_thread_id(name)
+                except ValueError:
+                    tid = (0, idx)
+                rows[NsysRowId.from_thread_id(tid)] = self.threads[name]
+        if self.raw_rows:
+            for uid, seq in self.raw_rows.items():
+                rows[NsysRowId.raw_row_uid(uid)] = seq
+        return NsysData(row2timeline_data=rows)
+
 
 def parse_nsys_timeline_json(file_path: str | Path) -> NsysThreadTimelines:
-    """Parse a normalized ``nsys-timeline/1`` JSON file.
-
-    Supported schemas:
-      1. Multi-thread: ``{"format": "nsys-timeline/1", "threads": {"main": [...], ...}}``
-      2. Single-thread: ``{"format": "nsys-timeline/1", "events": [...]}``
-    """
+    """Parse a normalized ``nsys-timeline/1`` or prepared ``NsysData`` JSON file."""
     path = Path(file_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError(f"nsys JSON {path} must be an object")
+
+    if "row2timeline_data" in raw:
+        ndata = NsysData.from_dict(raw)
+        tids = ndata.thread_timelines()
+        raw_rows = {
+            int(rid.value): seq
+            for rid, seq in ndata.row2timeline_data.items()
+            if rid.tag == "raw_row_uid" and isinstance(rid.value, int)
+        }
+        named = {f"{pid}:{tid}": seq for (pid, tid), seq in sorted(tids.items())}
+        return NsysThreadTimelines(
+            source="nsys_prepared_json",
+            threads=named,
+            thread_ids=tids,
+            raw_rows=raw_rows or None,
+        )
+
     if raw.get("format") != "nsys-timeline/1":
         raise ValueError(
-            f"nsys JSON {path} must have format='nsys-timeline/1', got {raw.get('format')!r}"
+            f"nsys JSON {path} must have format='nsys-timeline/1' or 'row2timeline_data', "
+            f"got {raw.get('format')!r}"
         )
 
     has_threads = "threads" in raw
@@ -185,39 +218,61 @@ def parse_nsys_timeline_json(file_path: str | Path) -> NsysThreadTimelines:
             f"nsys JSON {path} must specify exactly one of 'threads' or 'events'"
         )
 
+    raw_rows_out: dict[int, tuple[str, ...]] = {}
+    if "raw_rows" in raw:
+        rr = raw["raw_rows"]
+        if not isinstance(rr, Mapping):
+            raise ValueError(f"nsys JSON {path}: 'raw_rows' must be an object")
+        for k, ev_list in rr.items():
+            try:
+                uid = int(k)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"nsys JSON {path}: raw_rows key {k!r} must be int") from exc
+            raw_rows_out[uid] = _validate_event_list(ev_list, location=f"{path}:raw_rows[{k!r}]")
+
     if has_events:
         events = _validate_event_list(raw["events"], location=f"{path}:events")
-        return NsysThreadTimelines(source="nsys_timeline_json", threads={"default": events})
+        return NsysThreadTimelines(
+            source="nsys_timeline_json",
+            threads={"default": events},
+            thread_ids={(0, 0): events},
+            raw_rows=raw_rows_out or None,
+        )
 
     threads_raw = raw["threads"]
     if not isinstance(threads_raw, Mapping) or not threads_raw:
         raise ValueError(f"nsys JSON {path}: 'threads' must be a non-empty object")
     threads: dict[str, tuple[str, ...]] = {}
+    tid_map: dict[ThreadId, tuple[str, ...]] = {}
+    fallback_tid = 0
     for name, ev_list in threads_raw.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"nsys JSON {path}: thread names must be non-empty strings")
-        threads[name] = _validate_event_list(ev_list, location=f"{path}:threads[{name!r}]")
-    return NsysThreadTimelines(source="nsys_timeline_json", threads=threads)
+        seq = _validate_event_list(ev_list, location=f"{path}:threads[{name!r}]")
+        threads[name] = seq
+        try:
+            tid = parse_thread_id(name)
+        except ValueError:
+            tid = (0, fallback_tid)
+            fallback_tid += 1
+        tid_map[tid] = seq
+    return NsysThreadTimelines(
+        source="nsys_timeline_json",
+        threads=threads,
+        thread_ids=tid_map,
+        raw_rows=raw_rows_out or None,
+    )
 
 
 def parse_nsys_sqlite_threads(
     sqlite_path: str | Path,
     *,
     target_pid: int | None = None,
+    all_processes: bool = False,
     include_sources: Sequence[str] = ("nvtx", "cuda_runtime", "osrt"),
     execute_marker: str = "nvtx:05 execute",
 ) -> NsysThreadTimelines:
-    """Read per-thread event timelines from an ``nsys export --type=sqlite`` database.
-
-    Events are partitioned strictly by ``(pid, tid)`` unpacked from ``globalTid``
-    (``pid = (globalTid >> 24) & 0xFFFFFF``, ``tid = globalTid & 0xFFFFFF``) and
-    sorted chronologically within each thread. Unrelated threads are never merged.
-
-    Thread naming:
-      - ``"main"`` when ``tid == pid``
-      - ``"execute"`` when a non-main thread contains ``execute_marker``
-      - ``"tid:<tid>"`` for all remaining threads in the selected process
-    """
+    """Read per-thread event timelines from an ``nsys export --type=sqlite`` database."""
     path = Path(sqlite_path)
     if not path.is_file():
         raise FileNotFoundError(f"nsys sqlite file not found: {path}")
@@ -291,41 +346,51 @@ def parse_nsys_sqlite_threads(
         conn.close()
 
     if not per_pid_tid:
-        return NsysThreadTimelines(source="nsys_sqlite", threads={"default": ()})
+        return NsysThreadTimelines(source="nsys_sqlite", threads={}, thread_ids={})
 
     pid_event_totals: dict[int, int] = {}
     for (pid, _tid), events in per_pid_tid.items():
         pid_event_totals[pid] = pid_event_totals.get(pid, 0) + len(events)
 
-    selected_pid = target_pid
-    if selected_pid is None:
-        selected_pid = max(
-            pid_event_totals.items(),
-            key=lambda item: (item[1], -item[0]),
-        )[0]
-    elif selected_pid not in pid_event_totals:
-        raise ValueError(
-            f"target_pid={selected_pid} not found in nsys sqlite {path}; "
-            f"available pids: {sorted(pid_event_totals.keys())}"
-        )
+    selected_pids: set[int]
+    if all_processes and target_pid is None:
+        selected_pids = set(pid_event_totals.keys())
+    else:
+        selected_pid = target_pid
+        if selected_pid is None:
+            selected_pid = max(
+                pid_event_totals.items(),
+                key=lambda item: (item[1], -item[0]),
+            )[0]
+        elif selected_pid not in pid_event_totals:
+            raise ValueError(
+                f"target_pid={selected_pid} not found in nsys sqlite {path}; "
+                f"available pids: {sorted(pid_event_totals.keys())}"
+            )
+        selected_pids = {selected_pid}
 
     named_threads: dict[str, tuple[str, ...]] = {}
+    tid_map: dict[ThreadId, tuple[str, ...]] = {}
     execute_assigned = False
     for (pid, tid), events in sorted(per_pid_tid.items()):
-        if pid != selected_pid:
+        if pid not in selected_pids:
             continue
         events.sort(key=lambda item: (item[0], item[1]))
         seq = tuple(item[2] for item in events)
-        if tid == pid and "main" not in named_threads:
-            key = "main"
-        elif not execute_assigned and execute_marker in seq:
-            key = "execute"
-            execute_assigned = True
+        tid_map[(pid, tid)] = seq
+        if len(selected_pids) == 1:
+            if tid == pid and "main" not in named_threads:
+                key = "main"
+            elif not execute_assigned and execute_marker in seq:
+                key = "execute"
+                execute_assigned = True
+            else:
+                key = f"tid:{tid}"
         else:
-            key = f"tid:{tid}"
+            key = f"{pid}:{tid}"
         named_threads[key] = seq
 
-    return NsysThreadTimelines(source="nsys_sqlite", threads=named_threads)
+    return NsysThreadTimelines(source="nsys_sqlite", threads=named_threads, thread_ids=tid_map)
 
 
 def parse_nsys_sqlite_canonical_cuda(
@@ -335,21 +400,7 @@ def parse_nsys_sqlite_canonical_cuda(
     rank_index: int = 0,
     allowed_apis: frozenset[str] = CANONICAL_CUDA_RUNTIME_APIS,
 ) -> NsysThreadTimelines:
-    """Extract canonical PyTorch-direct CUDA Runtime API timelines from real nsys SQLite.
-
-    Handles both real-GPU captures (``CUPTI_ACTIVITY_KIND_RUNTIME``, stripping CUPTI ABI
-    suffixes and closed-source ``cuBLAS``/``NCCL``/``cuDNN v9`` internal sub-calls) and
-    Zero-GPU captures (``nsys profile -t nvtx`` emitting ``metaops_cuda`` NVTX push/pop
-    events with ``eventType = 59``).
-
-    Populates stable logical thread keys:
-      - ``"main"``: primary Python thread (``tid == pid``)
-      - ``"autograd"``: largest non-main CUDA worker thread (if present)
-      - ``"tid:<tid>"``: any additional CUDA worker threads
-      - ``"cuda_runtime"``: full chronologically ordered process-level canonical stream
-        across forward and autograd threads (selectable explicitly via
-        ``thread_name="cuda_runtime"``)
-    """
+    """Extract canonical PyTorch-direct CUDA Runtime API timelines per `(pid, tid)`."""
     path = Path(sqlite_path)
     if not path.is_file():
         raise FileNotFoundError(f"nsys sqlite file not found: {path}")
@@ -377,7 +428,11 @@ def parse_nsys_sqlite_canonical_cuda(
             )
 
         if not has_cupti_rt:
-            return NsysThreadTimelines(source="nsys_canonical_empty", threads={"cuda_runtime": ()})
+            return NsysThreadTimelines(
+                source="nsys_canonical_empty",
+                threads={},
+                thread_ids={},
+            )
 
         return _parse_cupti_real_gpu_canonical(
             conn,
@@ -421,7 +476,7 @@ def _build_canonical_thread_map(
     source: str,
 ) -> NsysThreadTimelines:
     if not events_with_tid:
-        return NsysThreadTimelines(source=source, threads={"cuda_runtime": ()})
+        return NsysThreadTimelines(source=source, threads={}, thread_ids={})
 
     events_with_tid.sort(key=lambda item: item[0])
     per_tid: dict[int, list[str]] = {}
@@ -431,6 +486,7 @@ def _build_canonical_thread_map(
         all_seq.append(cname)
 
     named: dict[str, tuple[str, ...]] = {"cuda_runtime": tuple(all_seq)}
+    tid_map: dict[ThreadId, tuple[str, ...]] = {}
     non_main_tids = [tid for tid in per_tid if tid != selected_pid]
     autograd_tid: int | None = None
     if non_main_tids:
@@ -438,6 +494,7 @@ def _build_canonical_thread_map(
 
     for tid in sorted(per_tid):
         seq = tuple(per_tid[tid])
+        tid_map[(selected_pid, tid)] = seq
         if tid == selected_pid:
             named["main"] = seq
         elif tid == autograd_tid:
@@ -445,7 +502,7 @@ def _build_canonical_thread_map(
         else:
             named[f"tid:{tid}"] = seq
 
-    return NsysThreadTimelines(source=source, threads=named)
+    return NsysThreadTimelines(source=source, threads=named, thread_ids=tid_map)
 
 
 def _parse_nvtx_zero_gpu_canonical(
@@ -482,7 +539,7 @@ def _parse_nvtx_zero_gpu_canonical(
         source_desc="nsys NVTX_EVENTS",
     )
     if selected_pid is None:
-        return NsysThreadTimelines(source="nsys_nvtx_zero_gpu", threads={"cuda_runtime": ()})
+        return NsysThreadTimelines(source="nsys_nvtx_zero_gpu", threads={}, thread_ids={})
 
     et_filter_alias = "AND n.eventType = 59" if has_event_type else ""
     if has_string_ids:
@@ -532,11 +589,7 @@ def _extract_cupti_real_gpu_timed_events(
     rank_index: int,
     allowed_apis: frozenset[str],
 ) -> tuple[int | None, list[tuple[int, int, int, str]]]:
-    """Extract `(start_ns, dur_ns, tid, canonical_api)` for Real-GPU CUPTI runtime traces.
-
-    Shared by `parse_nsys_sqlite_canonical_cuda` and `perfetto.py` so structural evaluation
-    and Perfetto visual timelines always apply the exact same cuBLAS/NCCL/cuDNN v9 filters.
-    """
+    """Return `(selected_pid, [(start_ns, dur_ns, tid, canonical_api), ...])` for CUPTI traces."""
     pid_rows = [
         (int(r[0]), int(r[1]))
         for r in conn.execute(
@@ -562,7 +615,7 @@ def _extract_cupti_real_gpu_timed_events(
     r_cols = {row[1] for row in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")}
     has_end = "end" in r_cols
     has_corr = "correlationId" in r_cols
-    end_expr = "r.end" if has_end else "r.start"
+    end_expr = "r.end" if has_end else "r.start + 1000"
     corr_expr = "r.correlationId" if has_corr else "-1"
 
     rt_rows = [
@@ -698,8 +751,6 @@ def _extract_cupti_real_gpu_timed_events(
                 if prev_cname in ("cudaMalloc", "cudaFree"):
                     if not saw_cudnn_init:
                         break
-                    # Check if immediately preceded on the same thread by cudaStreamIsCapturing
-                    # (PyTorch CUDACachingAllocator signature).
                     preceded_by_capture = False
                     seen_same_tid = 0
                     k = j - 1
@@ -723,8 +774,7 @@ def _extract_cupti_real_gpu_timed_events(
             continue
         cname = canonicalize_cuda_api_name(raw_name)
         if cname in allowed_apis:
-            dur_ns = max(end_ns - start_ns, 1000)
-            timed_events.append((start_ns, dur_ns, tid, cname))
+            timed_events.append((start_ns, max(end_ns - start_ns, 1000), tid, cname))
 
     return selected_pid, timed_events
 
@@ -745,8 +795,7 @@ def _parse_cupti_real_gpu_canonical(
         allowed_apis=allowed_apis,
     )
     if selected_pid is None:
-        return NsysThreadTimelines(source="nsys_cupti_real_gpu", threads={"cuda_runtime": ()})
-
+        return NsysThreadTimelines(source="nsys_cupti_real_gpu", threads={}, thread_ids={})
     events_with_tid = [(st, tid, cname) for st, _dur, tid, cname in timed_events]
     return _build_canonical_thread_map(
         selected_pid,
@@ -761,17 +810,13 @@ def parse_metaops_jsonl_trace(
     mode: NsysParseMode = "canonical_cuda",
     allowed_apis: frozenset[str] = CANONICAL_CUDA_RUNTIME_APIS,
 ) -> NsysThreadTimelines:
-    """Parse a MetaOps CUDA Runtime trace (``.jsonl`` or ``.jsonl.gz``).
-
-    Each line is a JSON object emitted by ``METAOPS_CUDA_TRACE_LOG`` containing at least
-    ``api`` (or ``name``) and optionally ``t_us``/``ts`` and ``tid``.
-    """
+    """Parse a MetaOps CUDA Runtime trace (``.jsonl`` or ``.jsonl.gz``) into per-thread events."""
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"MetaOps trace file not found: {path}")
 
     opener = gzip.open if path.name.lower().endswith(".gz") else open
-    indexed_events: list[tuple[float, int, str, str, str | None]] = []
+    indexed_events: list[tuple[float, int, ThreadId, str, str | None]] = []
     has_cuda_runtime_stream = False
     with opener(path, "rt", encoding="utf-8") as fh:
         for seq_idx, raw_line in enumerate(fh):
@@ -786,19 +831,21 @@ def parse_metaops_jsonl_trace(
                 continue
             t_val = obj.get("t_us", obj.get("ts", float(seq_idx)))
             ts = float(t_val) if isinstance(t_val, (int, float)) else float(seq_idx)
-            tid_raw = obj.get("tid")
-            tid_key = str(tid_raw) if tid_raw is not None else "main"
+            pid_raw = obj.get("pid", 0)
+            tid_raw = obj.get("tid", pid_raw)
+            pid = pid_raw if is_strict_int(pid_raw) else 0
+            tid = tid_raw if is_strict_int(tid_raw) else pid
             stream_raw = obj.get("stream")
             stream_name = str(stream_raw) if isinstance(stream_raw, str) else None
             if stream_name == "cuda_runtime":
                 has_cuda_runtime_stream = True
-            indexed_events.append((ts, seq_idx, tid_key, raw_api, stream_name))
+            indexed_events.append((ts, seq_idx, (pid, tid), raw_api, stream_name))
 
     indexed_events.sort(key=lambda item: (item[0], item[1]))
 
     if mode == "canonical_cuda":
         all_seq: list[str] = []
-        per_tid: dict[str, list[str]] = {}
+        per_tid: dict[ThreadId, list[str]] = {}
         for _ts, _idx, tid_key, raw_api, stream_name in indexed_events:
             if has_cuda_runtime_stream and stream_name != "cuda_runtime":
                 continue
@@ -808,28 +855,22 @@ def parse_metaops_jsonl_trace(
             all_seq.append(cname)
             per_tid.setdefault(tid_key, []).append(cname)
         threads: dict[str, tuple[str, ...]] = {"cuda_runtime": tuple(all_seq)}
-        if not per_tid:
-            return NsysThreadTimelines(source="metaops_jsonl", threads=threads)
-        if list(per_tid.keys()) == ["main"]:
-            threads["main"] = tuple(per_tid["main"])
-        else:
-            sorted_tids = sorted(per_tid.keys(), key=lambda k: (-len(per_tid[k]), k))
+        tid_map = {k: tuple(v) for k, v in sorted(per_tid.items())}
+        sorted_tids = sorted(per_tid.keys(), key=lambda k: (-len(per_tid[k]), k))
+        if sorted_tids:
             threads["main"] = tuple(per_tid[sorted_tids[0]])
-            if len(sorted_tids) > 1:
-                threads["autograd"] = tuple(per_tid[sorted_tids[1]])
-            for extra_tid in sorted_tids[2:]:
-                threads[f"tid:{extra_tid}"] = tuple(per_tid[extra_tid])
-        return NsysThreadTimelines(source="metaops_jsonl", threads=threads)
+        if len(sorted_tids) > 1:
+            threads["autograd"] = tuple(per_tid[sorted_tids[1]])
+        for extra_tid in sorted_tids[2:]:
+            threads[f"tid:{extra_tid[1]}"] = tuple(per_tid[extra_tid])
+        return NsysThreadTimelines(source="metaops_jsonl", threads=threads, thread_ids=tid_map)
 
-    raw_per_tid: dict[str, list[str]] = {}
+    raw_per_tid: dict[ThreadId, list[str]] = {}
     for _ts, _idx, tid_key, raw_api, _stream_name in indexed_events:
         raw_per_tid.setdefault(tid_key, []).append(f"cuda:{raw_api}")
-    if not raw_per_tid:
-        return NsysThreadTimelines(source="metaops_jsonl", threads={"main": ()})
-    return NsysThreadTimelines(
-        source="metaops_jsonl",
-        threads={k: tuple(v) for k, v in raw_per_tid.items()},
-    )
+    tid_map = {k: tuple(v) for k, v in sorted(raw_per_tid.items())}
+    named = {f"{p}:{t}": seq for (p, t), seq in tid_map.items()}
+    return NsysThreadTimelines(source="metaops_jsonl", threads=named, thread_ids=tid_map)
 
 
 def load_nsys_timelines(
@@ -838,6 +879,7 @@ def load_nsys_timelines(
     mode: NsysParseMode = "raw_threads",
     target_pid: int | None = None,
     rank_index: int = 0,
+    all_processes: bool = False,
 ) -> NsysThreadTimelines:
     """Load NSYS event timelines from `.json`, `.jsonl(.gz)`, `.sqlite`, or `.nsys-rep`."""
     if mode not in VALID_NSYS_PARSE_MODES:
@@ -864,57 +906,82 @@ def load_nsys_timelines(
                 target_pid=target_pid,
                 rank_index=rank_index,
             )
-        return parse_nsys_sqlite_threads(path, target_pid=target_pid)
+        return parse_nsys_sqlite_threads(
+            path,
+            target_pid=target_pid,
+            all_processes=all_processes,
+        )
     raise ValueError(
         f"Unsupported nsys file extension {suffix!r} for {path}; "
         "expected '.json' (nsys-timeline/1), '.jsonl(.gz)', '.sqlite', or '.nsys-rep'"
     )
 
 
-def make_nsys_structure_extractor(
+def load_nsys_data(
+    file_path: str | Path,
     *,
-    thread_name: str | None = None,
     mode: NsysParseMode = "raw_threads",
     target_pid: int | None = None,
     rank_index: int = 0,
-) -> ExtractFeature:
-    """Create an `ExtractFeature` for `nsys_structure_distance` pinned to a logical thread."""
-    if mode not in VALID_NSYS_PARSE_MODES:
-        raise ValueError(
-            f"Unsupported nsys parse mode {mode!r}; expected one of "
-            f"{sorted(VALID_NSYS_PARSE_MODES)}"
-        )
-
-    def _extract_run(run: AIInfraExecResult, extra_data_root_dir: str) -> ComparableFeature:
-        path = resolve_extra_data_path(extra_data_root_dir, run.nsys.relative_file_path)
-        timelines = load_nsys_timelines(
-            path,
-            mode=mode,
-            target_pid=target_pid,
-            rank_index=rank_index,
-        )
-        effective_thread = thread_name
-        if (
-            effective_thread is None
-            and mode == "canonical_cuda"
-            and "cuda_runtime" in timelines.threads
-        ):
-            effective_thread = "cuda_runtime"
-        seq = timelines.select_thread(thread_name=effective_thread)
-        return ComparableFeature.seq_feature(seq)
-
-    def _extractor(
-        case: CompareCase[AIInfraExecResult],
-        extra_data_root_dir: str,
-    ) -> CompareCase[ComparableFeature]:
-        flat_runs, index_case = flatten_compare_case(case)
-        features = [_extract_run(r, extra_data_root_dir) for r in flat_runs]
-        return unflatten_compare_case(features, index_case)
-
-    return _extractor
+    all_processes: bool = False,
+) -> NsysData:
+    """Load an nsys file directly into prepared `NsysData` (`row2timeline_data`)."""
+    timelines = load_nsys_timelines(
+        file_path,
+        mode=mode,
+        target_pid=target_pid,
+        rank_index=rank_index,
+        all_processes=all_processes,
+    )
+    return timelines.to_nsys_data()
 
 
-extract_nsys_structure_feature: ExtractFeature = make_nsys_structure_extractor()
+def prepare_exec_result_from_files(
+    callwatch_path: str | Path,
+    nsys_path: str | Path,
+    *,
+    nsys_mode: NsysParseMode = "canonical_cuda",
+    target_pid: int | None = None,
+    rank_index: int = 0,
+    align_single_thread_callwatch: bool = True,
+) -> AIInfraExecResult:
+    """Prepare a single-run `AIInfraExecResult` on a shared `(pid, tid)` domain from raw files.
+
+    When `callwatch_path` is a single-thread `callwatch/1` report lacking OS `pid`/`tid`
+    metadata and `align_single_thread_callwatch=True`, its data is aligned onto the primary
+    `nsys` thread (`tid == pid`, else largest `nsys` thread) and any remaining C++-only `nsys`
+    threads (e.g. autograd worker) receive an explicit empty `CallwatchThreadData.empty()`.
+    """
+    nsys_data = load_nsys_data(
+        nsys_path,
+        mode=nsys_mode,
+        target_pid=target_pid,
+        rank_index=rank_index,
+    )
+    parsed_cw = parse_callwatch_report(callwatch_path)
+
+    nsys_threads = nsys_data.thread_timelines()
+    if (
+        align_single_thread_callwatch
+        and not parsed_cw.has_explicit_thread_ids
+        and len(parsed_cw.per_thread) == 1
+        and nsys_threads
+    ):
+        only_tdata = next(iter(parsed_cw.per_thread.values()))
+        main_candidates = [tid for tid in sorted(nsys_threads) if tid[0] == tid[1]]
+        if main_candidates:
+            primary_tid = max(main_candidates, key=lambda t: (len(nsys_threads[t]), -t[0], -t[1]))
+        else:
+            primary_tid = max(nsys_threads, key=lambda t: (len(nsys_threads[t]), -t[0], -t[1]))
+        aligned_cw: dict[ThreadId, CallwatchThreadData] = {primary_tid: only_tdata}
+        for other_tid in sorted(nsys_threads):
+            if other_tid != primary_tid:
+                aligned_cw[other_tid] = CallwatchThreadData.empty()
+        cw_data = CallwatchData(thread_id2stack_sets=aligned_cw)
+    else:
+        cw_data = CallwatchData(thread_id2stack_sets=parsed_cw.per_thread)
+
+    return AIInfraExecResult(callwatch=cw_data, nsys=nsys_data)
 
 
 def _validate_event_list(raw: Any, *, location: str) -> tuple[str, ...]:

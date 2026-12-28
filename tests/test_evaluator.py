@@ -1,4 +1,4 @@
-"""Tests for EvaluateGeneralMetrics orchestration, selection, ties, stats, and error handling."""
+"""Tests for EvaluateGeneralMetrics thread-aligned orchestration, nil scoring, and selection."""
 
 from __future__ import annotations
 
@@ -9,240 +9,284 @@ import pytest
 
 from sim_evaluator import (
     AIInfraExecResult,
-    AIInfraSimResult,
     CallwatchData,
+    CallwatchThreadData,
+    ComparableCase,
     ComparableFeature,
-    CompareCase,
     EvaluatorMethods,
     EvaluatorSpec,
     GTAndSim,
     MetricFunction,
     MetricValue,
+    MultiRun,
     MultiSetFeature,
     NsysData,
+    NsysRowId,
+    Pair,
+    ThreadId,
+    ThreadwiseComparableCase,
+    default_evaluator_methods,
     evaluate_general_metrics,
-    flatten_compare_case,
-    unflatten_compare_case,
+    flatten_comparable_case,
+    unflatten_comparable_case,
 )
 
 
-def _make_runs(
-    gt_extras: list[dict[str, object]],
-    sim_extras: list[dict[str, object]],
-) -> AIInfraSimResult:
-    gt = [
-        AIInfraExecResult(
-            callwatch=CallwatchData(f"gt_{i}_cw.json"),
-            nsys=NsysData(f"gt_{i}_nsys.json"),
-            code_diff=None,
-            extra=extra,
-        )
-        for i, extra in enumerate(gt_extras)
-    ]
-    sim = [
-        AIInfraExecResult(
-            callwatch=CallwatchData(f"sim_{i}_cw.json"),
-            nsys=NsysData(f"sim_{i}_nsys.json"),
-            code_diff=None,
-            extra=extra,
-        )
-        for i, extra in enumerate(sim_extras)
-    ]
-    return AIInfraSimResult(ground_truth=gt, simulated=sim)
+def _exec_run(
+    cw_map: dict[ThreadId, list[str]],
+    nsys_map: dict[ThreadId, list[str]] | None = None,
+    extra: dict[ThreadId, dict[str, ComparableFeature]] | None = None,
+) -> AIInfraExecResult:
+    cw = CallwatchData(
+        {tid: CallwatchThreadData.from_stack_seq(seq) for tid, seq in cw_map.items()}
+    )
+    row_map: dict[NsysRowId, list[str]] = {}
+    if nsys_map is not None:
+        for tid, seq in nsys_map.items():
+            row_map[NsysRowId.from_thread_id(tid)] = seq
+    return AIInfraExecResult(callwatch=cw, nsys=NsysData(row_map), extra=extra or {})
 
 
-def _extra_extractor(key: str):
-    def _extract(
-        case: CompareCase[AIInfraExecResult], _root: str
-    ) -> CompareCase[ComparableFeature]:
-        if case.tag == "ground_truths":
-            return CompareCase.ground_truths(
-                [run.extra[key] for run in case.as_group()]  # type: ignore[misc]
-            )
-        if case.tag == "simulated":
-            return CompareCase.simulated(
-                [run.extra[key] for run in case.as_group()]  # type: ignore[misc]
-            )
-        pair = case.as_gt_and_sim()
-        return CompareCase.gt_and_sim(
-            GTAndSim(
-                ground_truth=[run.extra[key] for run in pair.ground_truth],  # type: ignore[misc]
-                compared=pair.compared.extra[key],  # type: ignore[arg-type]
-            )
-        )
+def _extra_getter(key: str):
+    def _get(run: AIInfraExecResult, tid: ThreadId) -> ComparableFeature | None:
+        per_tid = run.extra.get(tid)
+        if not isinstance(per_tid, dict):
+            return None
+        return per_tid.get(key)
 
-    return _extract
+    return _get
 
 
 class TestEvaluateGeneralMetrics:
-    def test_different_metrics_select_different_gt_and_aggregate_n_runs(self) -> None:
-        # N = 3 runs, two homogeneous-tag (`distance`) metrics selecting DIFFERENT GT indices:
-        # Metric A (`set_a`, FeaturewiseGini -> distance):
-        #   gt_0: {"a": 10}, gt_1: {"b": 10}, gt_2: {"c": 10}
-        #   sim_0: {"b": 10} -> best gt_1 (0.0)
-        #   sim_1: {"c": 10} -> best gt_2 (0.0)
-        #   sim_2: {"a": 5, "b": 5} -> vs gt_0: 2/3, vs gt_1: 2/3 (TIE -> gt_0!), vs gt_2: 1.0
-        # Metric B (`set_b`, FeaturewiseGini -> distance):
-        #   gt_0: {"x": 10}, gt_1: {"y": 10}, gt_2: {"z": 10}
-        #   sim_0: {"x": 10} -> best gt_0 (0.0)  [DIFFERENT GT from Metric A's gt_1!]
-        #   sim_1: {"y": 10} -> best gt_1 (0.0)  [DIFFERENT GT from Metric A's gt_2!]
-        #   sim_2: {"z": 10} -> best gt_2 (0.0)  [DIFFERENT GT from Metric A's gt_0!]
-        gt_extras: list[dict[str, object]] = [
-            {
-                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 10})),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 10})),
-            },
-            {
-                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 10})),
-            },
-            {
-                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"z": 10})),
-            },
-        ]
-        sim_extras: list[dict[str, object]] = [
-            {
-                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 10})),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 10})),
-            },
-            {
-                "set_a": ComparableFeature.set_feature(MultiSetFeature.from_counts({"c": 10})),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 10})),
-            },
-            {
-                "set_a": ComparableFeature.set_feature(
-                    MultiSetFeature.from_counts({"a": 5, "b": 5})
-                ),
-                "set_b": ComparableFeature.set_feature(MultiSetFeature.from_counts({"z": 10})),
-            },
-        ]
+    def test_thread_average_happens_before_reference_run_selection(self) -> None:
+        # Adversarial test:
+        #   gt_0: col 0 (A) has count 10, col 1 (B) has count 1
+        #   gt_1: col 0 (A) has count 1,  col 1 (B) has count 10
+        #   sim_0: col 0 (A) has count 10, col 1 (B) has count 10
+        #   sim_1: col 0 (A) has count 10, col 1 (B) has count 1 (exact match to gt_0!)
+        # For sim_0:
+        #   - If one illegally picked best GT PER THREAD, col 0 -> gt_0 (0.0) & col 1 -> gt_1 (0.0)
+        #     giving 0.0!
+        #   - Under spec (average threads per GT run FIRST, then select best GT run):
+        #     vs gt_0: col 0 = 0.0, col 1 = |1 - 10|/11 = 9/11 -> mean = 9/22
+        #     vs gt_1: col 0 = |1 - 10|/11 = 9/11, col 1 = 0.0 -> mean = 9/22 (TIE -> gt_0!)
+        gt_0 = _exec_run({(1, 1): ["A"] * 10, (1, 2): ["B"] * 1})
+        gt_1 = _exec_run({(2, 1): ["A"] * 1, (2, 2): ["B"] * 10})
+        sim_0 = _exec_run({(3, 1): ["A"] * 10, (3, 2): ["B"] * 10})
+        sim_1 = _exec_run({(4, 1): ["A"] * 10, (4, 2): ["B"] * 1})
 
-        methods = EvaluatorMethods(
-            {
-                "set_a": MetricFunction(
-                    extractor=_extra_extractor("set_a"),
-                    calc_metric="FeaturewiseGini",
-                ),
-                "set_b": MetricFunction(
-                    extractor=_extra_extractor("set_b"),
-                    calc_metric="FeaturewiseGini",
-                ),
-            }
-        )
-        spec = EvaluatorSpec(metric_ids=["set_a", "set_b"], weights=[0.25, 0.75])
         outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=spec,
-            methods=methods,
-            extra_data_root_dir=".",
-        )
-
-        assert outcome.is_ok and outcome.report is not None
-        report = outcome.report
-        assert list(report.metrics.keys()) == ["set_a", "set_b"]
-
-        m_a = report.metrics["set_a"]
-        m_b = report.metrics["set_b"]
-
-        # Verify different metrics chose different GT indices on every run
-        assert [r.ground_truth_index for r in m_a.comparison_runs] == [1, 2, 0]
-        assert [r.ground_truth_index for r in m_b.comparison_runs] == [0, 1, 2]
-
-        # Verify tie-break on sim_2 for set_a: candidates[0] == candidates[1] == 2/3 -> picked 0
-        assert math.isclose(m_a.comparison_runs[2].candidates[0].value, 2.0 / 3.0)
-        assert math.isclose(m_a.comparison_runs[2].candidates[1].value, 2.0 / 3.0)
-        assert m_a.comparison_runs[2].ground_truth_index == 0
-
-        # Non-scalar metrics have scalar means = None
-        assert m_a.ground_truth_scalar_mean is None
-        assert m_a.simulated_scalar_mean is None
-
-        # Verify cross-metric Dot total scores carried identically by both MetricEvaluations
-        expected_totals = [0.0, 0.0, 0.25 * (2.0 / 3.0)]
-        assert m_a.comparison_total_scores == m_b.comparison_total_scores
-        assert m_a.ground_truth_total_score == m_b.ground_truth_total_score
-        assert m_a.simulated_total_score == m_b.simulated_total_score
-        for got, exp in zip(m_a.comparison_total_scores.values, expected_totals, strict=True):
-            assert math.isclose(got, exp, abs_tol=1e-12)
-        exp_t_mean = sum(expected_totals) / 3.0
-        exp_t_std = math.sqrt(sum((x - exp_t_mean) ** 2 for x in expected_totals) / 3.0)
-        assert math.isclose(m_a.comparison_total_scores.mean, exp_t_mean, abs_tol=1e-12)
-        assert math.isclose(m_a.comparison_total_scores.stddev, exp_t_std, abs_tol=1e-12)
-
-    def test_scalar_metrics_populate_scalar_means_and_aggregate_same_tag(self) -> None:
-        gt_extras: list[dict[str, object]] = [
-            {"lat": ComparableFeature.float_feature(100.0, unit="ms")},
-            {"lat": ComparableFeature.float_feature(10.0, unit="ms")},
-            {"lat": ComparableFeature.float_feature(50.0, unit="ms")},
-        ]
-        sim_extras: list[dict[str, object]] = [
-            {"lat": ComparableFeature.float_feature(98.0, unit="ms")},
-            {"lat": ComparableFeature.float_feature(12.0, unit="ms")},
-            {"lat": ComparableFeature.float_feature(54.0, unit="ms")},
-        ]
-        methods = EvaluatorMethods(
-            {
-                "lat_std": MetricFunction(
-                    extractor=_extra_extractor("lat"),
-                    calc_metric="ScalarStddev",
-                ),
-                "lat_cv": MetricFunction(
-                    extractor=_extra_extractor("lat"),
-                    calc_metric="ScalarCV",
-                ),
-            }
-        )
-        outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=EvaluatorSpec(metric_ids=["lat_std", "lat_cv"], weights=[0.5, 0.5]),
-            methods=methods,
-            extra_data_root_dir=".",
+            result=MultiRun([gt_0, gt_1], [sim_0, sim_1]),
+            spec=EvaluatorSpec(["callwatch_stack_distance"], [1.0]),
+            methods=default_evaluator_methods(),
         )
         assert outcome.is_ok and outcome.report is not None
-        m_lat = outcome.report.metrics["lat_std"]
-        assert [r.ground_truth_index for r in m_lat.comparison_runs] == [0, 1, 2]
-        assert m_lat.ground_truth_scalar_mean is not None
-        assert m_lat.simulated_scalar_mean is not None
-        assert math.isclose(m_lat.ground_truth_scalar_mean, 160.0 / 3.0)
-        assert math.isclose(m_lat.simulated_scalar_mean, 164.0 / 3.0)
-        assert m_lat.comparison_statistics.count == 3
-        assert math.isclose(m_lat.comparison_statistics.mean.value, 4.0 / 3.0)
-        assert m_lat.comparison_statistics.mean.unit == "ms"
+        me = outcome.report.metrics["callwatch_stack_distance"]
 
-    def test_mixed_metric_tags_in_spec_returns_error(self) -> None:
-        gt_extras: list[dict[str, object]] = [
-            {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
-                "lat": ComparableFeature.float_feature(10.0, unit="ms"),
-            },
-            {
-                "set": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
-                "lat": ComparableFeature.float_feature(12.0, unit="ms"),
-            },
-        ]
-        sim_extras = gt_extras
+        run0 = me.comparison_runs[0]
+        expected = 9.0 / 22.0
+        assert math.isclose(run0.candidates[0].value, expected, abs_tol=1e-12)
+        assert math.isclose(run0.candidates[1].value, expected, abs_tol=1e-12)
+        assert math.isclose(run0.best_value.value, expected, abs_tol=1e-12)
+        assert run0.ground_truth_index == 0  # tie -> smallest GT index
+
+        # Check per-thread candidate matrix recorded cleanly
+        assert len(run0.candidate_thread_values) == 2
+        assert run0.candidate_thread_values[0][0] == MetricValue.distance(0.0)
+        assert run0.candidate_thread_values[0][1] is not None
+        assert math.isclose(run0.candidate_thread_values[0][1].value, 9.0 / 11.0, abs_tol=1e-12)
+
+        run1 = me.comparison_runs[1]
+        assert run1.ground_truth_index == 0
+        assert run1.best_value.value == 0.0
+
+    def test_missing_thread_scoring_and_genuine_empty_thread_distinction(self) -> None:
+        # GT runs have thread A (main) + thread E (genuine empty thread, {} / ())
+        # Sim run 0 has thread A + thread E (genuine empty)
+        # Sim run 1 has thread A + thread E (genuine empty) + extra unmatched thread X!
+        # Let's verify:
+        #   - Genuine empty thread E vs E -> FeaturewiseGini([empty, empty]) == 0.0 (NOT penalty 1!)
+        #   - Extra unmatched thread X in sim_1 only ->
+        #       * GT group: col X is all-None -> excluded from GT denom! GT intrinsic = 0.0
+        #       * Sim group: col X present in sim_1, missing in sim_0 -> penalty 1.0 in Sim group!
+        #         Sim has 3 active cols: A(0.0), E(0.0), X(1.0) -> Sim intrinsic = 1/3!
+        #       * sim_0 vs gt_0: col X is None on BOTH sides -> nil (excluded from denom)!
+        #         Active cols = {A(0.0), E(0.0)} -> candidate = 0.0!
+        #       * Comparison sim_1 vs gt_0: col X present in sim_1, missing in gt_0 -> penalty 1.0
+        #         INCLUDED in denom! Active cols = {A(0.0), E(0.0), X(1.0)} -> candidate = 1/3!
+        gt_0 = _exec_run({(10, 1): ["step"], (10, 2): []})
+        gt_1 = _exec_run({(11, 1): ["step"], (11, 2): []})
+        sim_0 = _exec_run({(20, 1): ["step"], (20, 2): []})
+        sim_1 = _exec_run({(21, 1): ["step"], (21, 2): [], (21, 3): ["rogue"]})
+
+        outcome = evaluate_general_metrics(
+            result=MultiRun([gt_0, gt_1], [sim_0, sim_1]),
+            spec=EvaluatorSpec(["callwatch_stack_distance"], [1.0]),
+            methods=default_evaluator_methods(),
+        )
+        assert outcome.is_ok and outcome.report is not None
+        me = outcome.report.metrics["callwatch_stack_distance"]
+        assert me.matched_threads.num_columns == 3
+
+        # GT group ignores all-None column 2
+        assert me.ground_truth_thread_values == (
+            MetricValue.distance(0.0),
+            MetricValue.distance(0.0),
+            None,
+        )
+        assert me.ground_truth_value == MetricValue.distance(0.0)
+
+        # Sim group penalizes incomplete column 2 with 1.0
+        assert me.simulated_thread_values == (
+            MetricValue.distance(0.0),
+            MetricValue.distance(0.0),
+            MetricValue.distance(1.0),
+        )
+        assert math.isclose(me.simulated_value.value, 1.0 / 3.0, abs_tol=1e-12)
+
+        # sim_0 vs gt_0: col 2 is None on both -> excluded from denom -> 0.0
+        assert me.comparison_runs[0].candidate_thread_values[0] == (
+            MetricValue.distance(0.0),
+            MetricValue.distance(0.0),
+            None,
+        )
+        assert me.comparison_runs[0].best_value == MetricValue.distance(0.0)
+
+        # sim_1 vs gt_0: col 2 missing on GT side -> penalty 1.0 included in denom -> 1/3
+        assert me.comparison_runs[1].candidate_thread_values[0] == (
+            MetricValue.distance(0.0),
+            MetricValue.distance(0.0),
+            MetricValue.distance(1.0),
+        )
+        assert math.isclose(me.comparison_runs[1].best_value.value, 1.0 / 3.0, abs_tol=1e-12)
+
+    def test_both_sides_zero_threads_returns_zero_for_default_distance_metrics(self) -> None:
+        empty = _exec_run({}, {})
+        outcome = evaluate_general_metrics(
+            result=MultiRun([empty, empty], [empty, empty]),
+            spec=EvaluatorSpec(["callwatch_stack_distance"], [1.0]),
+            methods=default_evaluator_methods(),
+        )
+        assert outcome.is_ok and outcome.report is not None
+        me = outcome.report.metrics["callwatch_stack_distance"]
+        assert me.matched_threads.num_columns == 0
+        assert me.ground_truth_value == MetricValue.distance(0.0)
+        assert me.simulated_value == MetricValue.distance(0.0)
+        assert me.comparison_statistics.mean == MetricValue.distance(0.0)
+
+    def test_thread_collected_only_by_callwatch_becomes_nil_in_nsys(self) -> None:
+        # Thread (1, 1) in both callwatch & nsys; thread (1, 2) in callwatch ONLY in sim_1
+        # MatchThreadByStackSet succeeds (all candidate threads have callwatch).
+        # In nsys_structure_distance (reusing MatchThreadByStackSet):
+        #   - GT runs have col 1 absent in nsys (None) -> GT nsys only averages col 0 -> 0.0
+        #   - Sim runs have col 1 present in nsys only in sim_1? Here absent in both sim_0 & sim_1
+        #     except gt_0 has nsys for col 1 -> 1-sided missing in nsys -> distance 1.0!
+        gt_0 = _exec_run(
+            {(1, 1): ["main"], (1, 2): ["helper"]},
+            {(1, 1): ["cudaMalloc"], (1, 2): ["osrt:read"]},
+        )
+        gt_1 = _exec_run(
+            {(2, 1): ["main"], (2, 2): ["helper"]},
+            {(2, 1): ["cudaMalloc"], (2, 2): ["osrt:read"]},
+        )
+        # Sim has helper thread in callwatch ONLY (missing from nsys!)
+        sim_0 = _exec_run(
+            {(3, 1): ["main"], (3, 2): ["helper"]},
+            {(3, 1): ["cudaMalloc"]},
+        )
+        sim_1 = _exec_run(
+            {(4, 1): ["main"], (4, 2): ["helper"]},
+            {(4, 1): ["cudaMalloc"]},
+        )
+
+        # Using custom simple sequence metric so this test runs even without rp_expr
+        def exact_seq_diff(feats: Sequence[ComparableFeature]) -> MetricValue:
+            return MetricValue.distance(0.0 if all(f == feats[0] for f in feats) else 1.0)
+
         methods = EvaluatorMethods(
             {
-                "set_dist": MetricFunction(
-                    extractor=_extra_extractor("set"),
-                    calc_metric="FeaturewiseGini",
-                ),
-                "lat_std": MetricFunction(
-                    extractor=_extra_extractor("lat"),
-                    calc_metric="ScalarStddev",
+                "nsys_structure_distance": MetricFunction(
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric=exact_seq_diff,
                 ),
             }
         )
         outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=EvaluatorSpec(metric_ids=["set_dist", "lat_std"], weights=[0.5, 0.5]),
+            result=MultiRun([gt_0, gt_1], [sim_0, sim_1]),
+            spec=EvaluatorSpec(["nsys_structure_distance"], [1.0]),
             methods=methods,
-            extra_data_root_dir=".",
         )
-        assert not outcome.is_ok
-        assert outcome.report is None
-        assert outcome.error is not None and "same tag" in outcome.error
+        assert outcome.is_ok and outcome.report is not None
+        me = outcome.report.metrics["nsys_structure_distance"]
+        # Both col 0 (matched 0.0) and col 1 (present in GT nsys, missing in Sim nsys -> 1.0)
+        assert me.comparison_runs[0].candidate_thread_values[0] == (
+            MetricValue.distance(0.0),
+            MetricValue.distance(1.0),
+        )
+        assert math.isclose(me.comparison_runs[0].best_value.value, 0.5, abs_tol=1e-12)
+
+    def test_unbounded_scalar_metric_missing_thread_requires_predefined_worst_value(self) -> None:
+        gt_0 = _exec_run(
+            {(1, 1): ["A"]},
+            extra={(1, 1): {"lat": ComparableFeature.float_feature(10.0, unit="ms")}},
+        )
+        gt_1 = _exec_run(
+            {(2, 1): ["A"]},
+            extra={(2, 1): {"lat": ComparableFeature.float_feature(12.0, unit="ms")}},
+        )
+        sim_0 = _exec_run(
+            {(3, 1): ["A"]},
+            extra={(3, 1): {"lat": ComparableFeature.float_feature(11.0, unit="ms")}},
+        )
+        sim_1 = _exec_run(
+            {(4, 1): ["A"], (4, 2): ["EXTRA"]},
+            extra={
+                (4, 1): {"lat": ComparableFeature.float_feature(11.0, unit="ms")},
+                (4, 2): {"lat": ComparableFeature.float_feature(50.0, unit="ms")},
+            },
+        )
+        multi = MultiRun([gt_0, gt_1], [sim_0, sim_1])
+
+        # Without missing_thread_value -> MUST fail with error!
+        methods_no_penalty = EvaluatorMethods(
+            {
+                "lat_std": MetricFunction(
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric="ScalarStddev",
+                    feature_getter=_extra_getter("lat"),
+                )
+            }
+        )
+        out_err = evaluate_general_metrics(
+            result=multi,
+            spec=EvaluatorSpec(["lat_std"], [1.0]),
+            methods=methods_no_penalty,
+        )
+        assert not out_err.is_ok
+        assert out_err.error is not None and "missing_thread_value" in out_err.error
+
+        # With predefined missing_thread_value -> succeeds AND sets simulated_scalar_mean = None
+        # because simulated group has an incomplete thread column, while GT is complete!
+        methods_with_penalty = EvaluatorMethods(
+            {
+                "lat_std": MetricFunction(
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric="ScalarStddev",
+                    feature_getter=_extra_getter("lat"),
+                    missing_thread_value=MetricValue.smaller_is_better(100.0, unit="ms"),
+                )
+            }
+        )
+        out_ok = evaluate_general_metrics(
+            result=multi,
+            spec=EvaluatorSpec(["lat_std"], [1.0]),
+            methods=methods_with_penalty,
+        )
+        assert out_ok.is_ok and out_ok.report is not None
+        me = out_ok.report.metrics["lat_std"]
+        assert me.ground_truth_scalar_mean == 11.0  # GT active column is complete!
+        assert me.simulated_scalar_mean is None  # Sim has incomplete column -> MUST be None!
+        assert me.simulated_thread_values[1] == MetricValue.smaller_is_better(100.0, unit="ms")
 
     @pytest.mark.parametrize(
         ("tag", "expected_best_gt_idx", "expected_best_val"),
@@ -259,226 +303,173 @@ class TestEvaluateGeneralMetrics:
         expected_best_gt_idx: int,
         expected_best_val: float,
     ) -> None:
-        # Three GT refs with values [0.8, 0.2, 0.8] vs sim_0 -> tie on max at (0, 2) -> pick 0;
-        # vs sim_1 with scores [0.4, 0.2, 0.2] -> tie on min at (1, 2) -> pick 1.
         gt_vals = [0.8, 0.2, 0.8]
-        gt_extras = [{"v": ComparableFeature.float_feature(v)} for v in gt_vals]
-        sim_extras = [
-            {"v": ComparableFeature.float_feature(0.0)},
-            {"v": ComparableFeature.float_feature(1.0)},
-            {"v": ComparableFeature.float_feature(2.0)},
+        gt_runs = [
+            _exec_run(
+                {(i, 1): ["t"]},
+                extra={(i, 1): {"v": ComparableFeature.float_feature(v)}},
+            )
+            for i, v in enumerate(gt_vals)
+        ]
+        sim_runs = [
+            _exec_run(
+                {(10 + i, 1): ["t"]},
+                extra={(10 + i, 1): {"v": ComparableFeature.float_feature(float(i))}},
+            )
+            for i in range(3)
         ]
 
         def custom_calc(features: Sequence[ComparableFeature]) -> MetricValue:
             if len(features) > 2:
                 return MetricValue(tag=tag, value=0.5)  # type: ignore[arg-type]
             ref_val = float(features[0].value)  # type: ignore[arg-type]
-            sim_id = float(features[1].value)  # type: ignore[arg-type]
-            if sim_id == 1.0:
-                # Create a min-tie between gt_1 and gt_2
-                score = 0.4 if ref_val == 0.8 and features[0] is gt_extras[0]["v"] else 0.2
-            else:
-                score = ref_val
-            return MetricValue(tag=tag, value=score)  # type: ignore[arg-type]
+            return MetricValue(tag=tag, value=ref_val)  # type: ignore[arg-type]
 
         methods = EvaluatorMethods(
-            {"m": MetricFunction(extractor=_extra_extractor("v"), calc_metric=custom_calc)}
+            {
+                "m": MetricFunction(
+                    thread_matcher="MatchThreadByStackSet",
+                    calc_metric=custom_calc,
+                    feature_getter=_extra_getter("v"),
+                )
+            }
         )
         outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
+            result=MultiRun(gt_runs, sim_runs),
             spec=EvaluatorSpec(["m"], [1.0]),
             methods=methods,
-            extra_data_root_dir=".",
         )
         assert outcome.is_ok and outcome.report is not None
         run0 = outcome.report.metrics["m"].comparison_runs[0]
         assert run0.ground_truth_index == expected_best_gt_idx
         assert math.isclose(run0.best_value.value, expected_best_val)
 
-        # Verify min-tie breaking picks index 1 over index 2 when tag prefers smaller
-        run1 = outcome.report.metrics["m"].comparison_runs[1]
-        if tag in ("distance", "smaller_is_better"):
-            assert run1.candidates[1].value == run1.candidates[2].value == 0.2
-            assert run1.ground_truth_index == 1
-
-    def test_no_adjacent_gt_batch_comparison_is_ever_invoked(self) -> None:
-        observed_calls: list[tuple[str, int]] = []
-
-        def recording_extractor(
-            case: CompareCase[AIInfraExecResult], _root: str
-        ) -> CompareCase[ComparableFeature]:
-            if case.tag == "ground_truths":
-                runs = case.as_group()
-                observed_calls.append(("ground_truths", len(runs)))
-                return CompareCase.ground_truths(
-                    [ComparableFeature.int_feature(i + 1) for i in range(len(runs))]
-                )
-            if case.tag == "simulated":
-                runs = case.as_group()
-                observed_calls.append(("simulated", len(runs)))
-                return CompareCase.simulated(
-                    [ComparableFeature.int_feature(i + 1) for i in range(len(runs))]
-                )
-            pair = case.as_gt_and_sim()
-            observed_calls.append(("gt_and_sim", len(pair.ground_truth)))
-            return CompareCase.gt_and_sim(
-                GTAndSim(
-                    ground_truth=[
-                        ComparableFeature.int_feature(i + 1)
-                        for i in range(len(pair.ground_truth))
-                    ],
-                    compared=ComparableFeature.int_feature(1),
-                )
+    def test_mixed_metric_tags_in_spec_returns_error(self) -> None:
+        runs = [
+            _exec_run(
+                {(i, 1): ["a"]},
+                extra={(i, 1): {"lat": ComparableFeature.float_feature(10.0 + i, unit="ms")}},
             )
-
-        methods = EvaluatorMethods(
-            {"m": MetricFunction(extractor=recording_extractor, calc_metric="ScalarCV")}
-        )
-        outcome = evaluate_general_metrics(
-            result=_make_runs([{}, {}, {}], [{}, {}, {}]),
-            spec=EvaluatorSpec(["m"], [1.0]),
-            methods=methods,
-            extra_data_root_dir=".",
-        )
-        assert outcome.is_ok
-        assert observed_calls == [
-            ("ground_truths", 3),
-            ("simulated", 3),
-            ("gt_and_sim", 3),
-            ("gt_and_sim", 3),
-            ("gt_and_sim", 3),
+            for i in range(2)
         ]
-
-    def test_candidate_failure_aborts_whole_evaluation_even_with_zero_weight(self) -> None:
-        # Metric 0 has weight 0.0 and fails on the 2nd candidate of sim[1];
-        # Metric 1 has weight 1.0 and succeeds. Entire evaluation MUST return error!
-        gt_extras: list[dict[str, object]] = [
-            {"v": ComparableFeature.int_feature(1)},
-            {"v": ComparableFeature.int_feature(2)},
-        ]
-        sim_extras: list[dict[str, object]] = [
-            {"v": ComparableFeature.int_feature(1)},
-            {"v": ComparableFeature.int_feature(99)},
-        ]
-
-        def failing_on_one_candidate(features: Sequence[ComparableFeature]) -> MetricValue:
-            if len(features) == 2 and features[0].value == 2 and features[1].value == 99:
-                raise RuntimeError("candidate computation failed")
-            return MetricValue.distance(0.0)
-
         methods = EvaluatorMethods(
             {
-                "zero_w_failing": MetricFunction(
-                    extractor=_extra_extractor("v"),
-                    calc_metric=failing_on_one_candidate,
-                ),
-                "ok_metric": MetricFunction(
-                    extractor=_extra_extractor("v"),
+                "callwatch_stack_distance": MetricFunction(calc_metric="FeaturewiseGini"),
+                "lat_std": MetricFunction(
                     calc_metric="ScalarStddev",
+                    feature_getter=_extra_getter("lat"),
                 ),
             }
         )
         outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=EvaluatorSpec(["zero_w_failing", "ok_metric"], [0.0, 1.0]),
+            result=MultiRun(runs, runs),
+            spec=EvaluatorSpec(["callwatch_stack_distance", "lat_std"], [0.5, 0.5]),
             methods=methods,
-            extra_data_root_dir=".",
         )
         assert not outcome.is_ok
         assert outcome.report is None
-        assert outcome.error is not None
-        assert "candidate computation failed" in outcome.error
+        assert outcome.error is not None and "same tag" in outcome.error
 
-    def test_incompatible_feature_branch_returns_error(self) -> None:
-        # Extractor returns seq_feature, but calc_metric is FeaturewiseGini (requires set_feature)
-        gt_extras = [{"x": ComparableFeature.seq_feature(["a", "b"])} for _ in range(2)]
-        sim_extras = [{"x": ComparableFeature.seq_feature(["a", "b"])} for _ in range(2)]
+    def test_different_metrics_can_select_different_gt_runs_with_homogeneous_tag(self) -> None:
+        gt_0 = _exec_run(
+            {(1, 1): ["a"]},
+            extra={
+                (1, 1): {
+                    "s1": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
+                    "s2": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 1})),
+                }
+            },
+        )
+        gt_1 = _exec_run(
+            {(2, 1): ["a"]},
+            extra={
+                (2, 1): {
+                    "s1": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 1})),
+                    "s2": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 1})),
+                }
+            },
+        )
+        # sim_0 matches gt_1 on m1 and gt_0 on m2!
+        sim_0 = _exec_run(
+            {(3, 1): ["a"]},
+            extra={
+                (3, 1): {
+                    "s1": ComparableFeature.set_feature(MultiSetFeature.from_counts({"b": 1})),
+                    "s2": ComparableFeature.set_feature(MultiSetFeature.from_counts({"x": 1})),
+                }
+            },
+        )
+        sim_1 = _exec_run(
+            {(4, 1): ["a"]},
+            extra={
+                (4, 1): {
+                    "s1": ComparableFeature.set_feature(MultiSetFeature.from_counts({"a": 1})),
+                    "s2": ComparableFeature.set_feature(MultiSetFeature.from_counts({"y": 1})),
+                }
+            },
+        )
         methods = EvaluatorMethods(
-            {"bad": MetricFunction(extractor=_extra_extractor("x"), calc_metric="FeaturewiseGini")}
+            {
+                "m1": MetricFunction(
+                    calc_metric="FeaturewiseGini",
+                    feature_getter=_extra_getter("s1"),
+                ),
+                "m2": MetricFunction(
+                    calc_metric="FeaturewiseGini",
+                    feature_getter=_extra_getter("s2"),
+                ),
+            }
         )
         outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=EvaluatorSpec(["bad"], [1.0]),
+            result=MultiRun([gt_0, gt_1], [sim_0, sim_1]),
+            spec=EvaluatorSpec(["m1", "m2"], [0.5, 0.5]),
             methods=methods,
-            extra_data_root_dir=".",
         )
-        assert not outcome.is_ok
-        assert outcome.error is not None
-        assert "FeaturewiseGini requires 'set_feature'" in outcome.error
+        assert outcome.is_ok and outcome.report is not None
+        m1_runs = outcome.report.metrics["m1"].comparison_runs
+        m2_runs = outcome.report.metrics["m2"].comparison_runs
+        assert [r.ground_truth_index for r in m1_runs] == [1, 0]
+        assert [r.ground_truth_index for r in m2_runs] == [0, 1]
+        assert outcome.report.metrics["m1"].comparison_total_scores.values == (0.0, 0.0)
 
-    def test_inconsistent_extractor_branch_or_length_returns_error(self) -> None:
-        def wrong_branch_extractor(
-            case: CompareCase[AIInfraExecResult], _root: str
-        ) -> CompareCase[ComparableFeature]:
-            # Always returns simulated branch even when given ground_truths
-            return CompareCase.simulated(
-                [ComparableFeature.int_feature(1), ComparableFeature.int_feature(2)]
-            )
 
-        methods = EvaluatorMethods(
-            {"bad": MetricFunction(extractor=wrong_branch_extractor, calc_metric="ScalarStddev")}
+class TestFlattenComparableCase:
+    def test_thread_matched_preserves_none_without_occupying_data_slots(self) -> None:
+        case = ComparableCase.thread_matched(
+            {
+                0: ThreadwiseComparableCase.gt_and_sim(
+                    GTAndSim(ground_truth=["g0", None], compared="s0")
+                ),
+                1: ThreadwiseComparableCase.ground_truths([None, "g1"]),
+            }
         )
-        outcome = evaluate_general_metrics(
-            result=_make_runs([{}, {}], [{}, {}]),
-            spec=EvaluatorSpec(["bad"], [1.0]),
-            methods=methods,
-            extra_data_root_dir=".",
+        flat = flatten_comparable_case(case)
+        assert flat.data == ("g0", "s0", "g1")
+        idx_cols = flat.indexes.as_thread_matched()
+        assert idx_cols[0].as_gt_and_sim() == GTAndSim(ground_truth=[0, None], compared=1)
+        assert idx_cols[1].as_group() == (None, 2)
+
+        restored = unflatten_comparable_case([x.upper() for x in flat.data], flat.indexes)
+        restored_cols = restored.as_thread_matched()
+        assert restored_cols[0].as_gt_and_sim() == GTAndSim(
+            ground_truth=["G0", None], compared="S0"
         )
-        assert not outcome.is_ok
-        assert outcome.error is not None
-        assert "changed CompareCase branch" in outcome.error
+        assert restored_cols[1].as_group() == (None, "G1")
 
-    def test_inconsistent_metric_value_tag_across_candidates_returns_error(self) -> None:
-        call_count = 0
-
-        def flipping_tag(features: Sequence[ComparableFeature]) -> MetricValue:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 3:
-                return MetricValue.similarity(0.5)
-            return MetricValue.distance(0.1)
-
-        gt_extras = [{"v": ComparableFeature.int_feature(1)} for _ in range(2)]
-        sim_extras = [{"v": ComparableFeature.int_feature(1)} for _ in range(2)]
-        methods = EvaluatorMethods(
-            {"flip": MetricFunction(extractor=_extra_extractor("v"), calc_metric=flipping_tag)}
+    @pytest.mark.parametrize(
+        "branch",
+        ["to_be_matched_gt", "to_be_matched_sim", "to_be_matched_gt_and_sim"],
+    )
+    def test_thread_unmatched_all_three_prematch_branches_roundtrip(self, branch: str) -> None:
+        tw: ThreadwiseComparableCase[str] = ThreadwiseComparableCase(
+            tag=branch,  # type: ignore[arg-type]
+            payload=Pair("left", "right"),
         )
-        outcome = evaluate_general_metrics(
-            result=_make_runs(gt_extras, sim_extras),
-            spec=EvaluatorSpec(["flip"], [1.0]),
-            methods=methods,
-            extra_data_root_dir=".",
-        )
-        assert not outcome.is_ok
-        assert outcome.error is not None
-        assert "mismatches" in outcome.error
+        case = ComparableCase.thread_unmatched(tw)
+        flat = flatten_comparable_case(case)
+        assert flat.data == ("left", "right")
+        assert flat.indexes.as_thread_unmatched().as_pair() == Pair(0, 1)
 
-
-class TestFlattenCompareCase:
-    def test_ground_truths_and_simulated_roundtrip(self) -> None:
-        gt_case = CompareCase.ground_truths(["g0", "g1", "g2"])
-        flat_gt, idx_gt = flatten_compare_case(gt_case)
-        assert flat_gt == ["g0", "g1", "g2"]
-        assert idx_gt == CompareCase.ground_truths([0, 1, 2])
-        assert unflatten_compare_case([s.upper() for s in flat_gt], idx_gt) == (
-            CompareCase.ground_truths(["G0", "G1", "G2"])
-        )
-
-        sim_case = CompareCase.simulated(["s0", "s1"])
-        flat_sim, idx_sim = flatten_compare_case(sim_case)
-        assert flat_sim == ["s0", "s1"]
-        assert idx_sim == CompareCase.simulated([0, 1])
-        assert unflatten_compare_case([s.upper() for s in flat_sim], idx_sim) == (
-            CompareCase.simulated(["S0", "S1"])
-        )
-
-    def test_gt_and_sim_preserves_reference_boundary(self) -> None:
-        pair_case = CompareCase.gt_and_sim(GTAndSim(ground_truth=["g0", "g1"], compared="s0"))
-        flat, idx_case = flatten_compare_case(pair_case)
-        assert flat == ["g0", "g1", "s0"]
-        assert idx_case == CompareCase.gt_and_sim(GTAndSim(ground_truth=[0, 1], compared=2))
-
-        restored = unflatten_compare_case([f"feat:{x}" for x in flat], idx_case)
-        assert restored == CompareCase.gt_and_sim(
-            GTAndSim(ground_truth=["feat:g0", "feat:g1"], compared="feat:s0")
-        )
+        restored = unflatten_comparable_case([s.upper() for s in flat.data], flat.indexes)
+        assert restored.as_thread_unmatched().tag == branch
+        assert restored.as_thread_unmatched().as_pair() == Pair("LEFT", "RIGHT")

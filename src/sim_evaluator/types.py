@@ -1,8 +1,9 @@
-"""Core domain types matching `docs/general-metrics-evaluator.md`."""
+"""Core domain types matching `docs/general-metrics-evaluator.md` (thread-aligned spec)."""
 
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, Literal, TypeGuard, TypeVar
@@ -14,6 +15,8 @@ ElementT = str | int
 ElemT = TypeVar("ElemT", bound=ElementT)
 MetricId = str
 DotResult = float
+ThreadId = tuple[int, int]
+NsysTimelineData = tuple[str, ...]
 
 MetricValueTag = Literal[
     "distance",
@@ -41,7 +44,32 @@ BUILTIN_CALC_METRIC_NAMES: frozenset[str] = frozenset(
     {"FeaturewiseGini", "StructuralDiff", "ScalarStddev", "ScalarCV"}
 )
 
-CompareCaseTag = Literal["gt_and_sim", "ground_truths", "simulated"]
+BuiltinThreadMatcherName = Literal[
+    "MatchThreadByStackSet",
+    "MatchThreadByStackSeq",
+    "MatchThreadByNsysTimeline",
+]
+BUILTIN_THREAD_MATCHER_NAMES: frozenset[str] = frozenset(
+    {
+        "MatchThreadByStackSet",
+        "MatchThreadByStackSeq",
+        "MatchThreadByNsysTimeline",
+    }
+)
+DEFAULT_THREAD_MATCHER_NAME: BuiltinThreadMatcherName = "MatchThreadByStackSet"
+
+ThreadwiseComparableCaseTag = Literal[
+    "gt_and_sim",
+    "ground_truths",
+    "simulated",
+    "to_be_matched_gt",
+    "to_be_matched_sim",
+    "to_be_matched_gt_and_sim",
+]
+TO_BE_MATCHED_TAGS: frozenset[str] = frozenset(
+    {"to_be_matched_gt", "to_be_matched_sim", "to_be_matched_gt_and_sim"}
+)
+ComparableCaseTag = Literal["thread_matched", "thread_unmatched"]
 
 
 def is_strict_int(value: Any) -> TypeGuard[int]:
@@ -57,6 +85,86 @@ def is_strict_number(value: Any) -> TypeGuard[int | float]:
 def is_valid_element(value: Any) -> bool:
     """Return True if value is a valid set/sequence element (`str | int`, excluding bool)."""
     return isinstance(value, str) or is_strict_int(value)
+
+
+def is_valid_thread_id(value: Any) -> TypeGuard[ThreadId]:
+    """Return True if value is a `(pid, tid)` pair of strict ints."""
+    return (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and is_strict_int(value[0])
+        and is_strict_int(value[1])
+    )
+
+
+def format_thread_id(thread_id: ThreadId) -> str:
+    """Format a `(pid, tid)` tuple as canonical JSON key `'pid:tid'`."""
+    if not is_valid_thread_id(thread_id):
+        raise TypeError(f"Expected ThreadId (int, int), got {thread_id!r}")
+    return f"{thread_id[0]}:{thread_id[1]}"
+
+
+def parse_thread_id(raw: Any) -> ThreadId:
+    """Parse a `ThreadId` from `(pid, tid)`, `[pid, tid]`, `{'pid', 'tid'}`, or `'pid:tid'`."""
+    if isinstance(raw, (tuple, list)):
+        if len(raw) != 2 or not is_strict_int(raw[0]) or not is_strict_int(raw[1]):
+            raise ValueError(f"ThreadId sequence must be [int, int], got {raw!r}")
+        return (raw[0], raw[1])
+    if isinstance(raw, Mapping):
+        pid = raw.get("pid")
+        tid = raw.get("tid")
+        if not is_strict_int(pid) or not is_strict_int(tid):
+            raise ValueError(f"ThreadId mapping must have int 'pid' and 'tid', got {raw!r}")
+        return (pid, tid)
+    if isinstance(raw, str):
+        parts = raw.strip().split(":")
+        if len(parts) == 2:
+            try:
+                return (int(parts[0]), int(parts[1]))
+            except ValueError as exc:
+                raise ValueError(f"Invalid ThreadId string {raw!r}") from exc
+    raise ValueError(f"Invalid ThreadId representation: {raw!r}")
+
+
+@dataclass(frozen=True)
+class Pair(Generic[T]):
+    """Ordered pair of homogeneous elements (`first`, `second`)."""
+
+    first: T
+    second: T
+
+    def to_dict(
+        self,
+        serializer: Callable[[T], Any] | None = None,
+    ) -> dict[str, Any]:
+        fn = serializer if serializer is not None else lambda x: x
+        return {"first": fn(self.first), "second": fn(self.second)}
+
+
+@dataclass(frozen=True)
+class MultiRun(Generic[T]):
+    """Paired ground-truth and simulated run sequences (`len(gt) == len(sim) >= 2`)."""
+
+    ground_truth: tuple[T, ...]
+    simulated: tuple[T, ...]
+
+    def __init__(
+        self,
+        ground_truth: Sequence[T],
+        simulated: Sequence[T],
+    ) -> None:
+        object.__setattr__(self, "ground_truth", tuple(ground_truth))
+        object.__setattr__(self, "simulated", tuple(simulated))
+
+    def to_dict(
+        self,
+        serializer: Callable[[T], Any] | None = None,
+    ) -> dict[str, Any]:
+        fn = serializer if serializer is not None else lambda x: x
+        return {
+            "ground_truth": [fn(item) for item in self.ground_truth],
+            "simulated": [fn(item) for item in self.simulated],
+        }
 
 
 @dataclass(frozen=True)
@@ -83,11 +191,11 @@ class MetricValue:
                     f"MetricValue({self.tag!r}) must be within [0, 1], got {numeric!r}"
                 )
         elif numeric < 0.0:
-            raise ValueError(
-                f"MetricValue({self.tag!r}) must be >= 0, got {numeric!r}"
-            )
+            raise ValueError(f"MetricValue({self.tag!r}) must be >= 0, got {numeric!r}")
         if self.unit is not None and not isinstance(self.unit, str):
-            raise TypeError(f"MetricValue.unit must be str or None, got {type(self.unit).__name__}")
+            raise TypeError(
+                f"MetricValue.unit must be str or None, got {type(self.unit).__name__}"
+            )
         object.__setattr__(self, "value", numeric)
 
     @property
@@ -120,7 +228,7 @@ class MetricValue:
 
 @dataclass(frozen=True)
 class MultiSetFeature(Generic[T_co]):
-    """Feature occurrence counts for a single run; the feature set is `elem2counts.keys()`."""
+    """Feature occurrence counts for a single thread; the feature set is `elem2counts.keys()`."""
 
     elem2counts: Mapping[T_co, int]
 
@@ -160,7 +268,7 @@ SeqFeature = tuple[ElementT, ...]
 
 @dataclass(frozen=True)
 class ComparableFeature:
-    """Single-run intermediate comparable feature (`Oneof`)."""
+    """Single-thread intermediate comparable feature (`Oneof`)."""
 
     tag: ComparableFeatureTag
     value: MultiSetFeature[ElementT] | tuple[ElementT, ...] | int | float
@@ -228,114 +336,331 @@ class ComparableFeature:
 
 
 @dataclass(frozen=True)
-class CallwatchData:
-    """Single-run callwatch data file path relative to `extra_data_root_dir`."""
+class CallwatchThreadData:
+    """Prepared per-thread callwatch features (`stack_counts` consistent with `stack_seq`)."""
 
-    relative_file_path: str
+    stack_counts: Mapping[str, int]
+    stack_seq: tuple[str, ...]
+
+    def __init__(
+        self,
+        stack_counts: Mapping[str, int],
+        stack_seq: Sequence[str],
+    ) -> None:
+        if not isinstance(stack_counts, Mapping):
+            raise TypeError("CallwatchThreadData.stack_counts must be a mapping")
+        if not isinstance(stack_seq, (list, tuple)):
+            raise TypeError("CallwatchThreadData.stack_seq must be a list or tuple")
+
+        clean_counts: dict[str, int] = {}
+        for stack_key, count in stack_counts.items():
+            if not isinstance(stack_key, str) or not stack_key:
+                raise ValueError(
+                    f"CallwatchThreadData stack key must be non-empty str, got {stack_key!r}"
+                )
+            if not is_strict_int(count) or count < 1:
+                raise ValueError(
+                    f"CallwatchThreadData count for {stack_key!r} must be positive int, "
+                    f"got {count!r}"
+                )
+            clean_counts[stack_key] = count
+
+        clean_seq = tuple(stack_seq)
+        for idx, item in enumerate(clean_seq):
+            if not isinstance(item, str) or not item:
+                raise ValueError(
+                    f"CallwatchThreadData.stack_seq[{idx}] must be non-empty str, got {item!r}"
+                )
+
+        seq_counter = dict(Counter(clean_seq))
+        if seq_counter != clean_counts:
+            raise ValueError(
+                "CallwatchThreadData invariant violated: stack_seq counts must equal "
+                f"stack_counts (seq={seq_counter!r}, counts={clean_counts!r})"
+            )
+
+        object.__setattr__(self, "stack_counts", clean_counts)
+        object.__setattr__(self, "stack_seq", clean_seq)
+
+    @classmethod
+    def from_stack_seq(cls, stack_seq: Sequence[str]) -> CallwatchThreadData:
+        """Build `CallwatchThreadData` directly from a full ordered stack sequence."""
+        seq_tuple = tuple(stack_seq)
+        return cls(stack_counts=dict(Counter(seq_tuple)), stack_seq=seq_tuple)
+
+    @classmethod
+    def empty(cls) -> CallwatchThreadData:
+        """Represent a genuine empty thread with zero recorded calls."""
+        return cls(stack_counts={}, stack_seq=())
 
     def to_dict(self) -> dict[str, Any]:
-        return {"relative_file_path": self.relative_file_path}
+        return {
+            "stack_counts": dict(self.stack_counts),
+            "stack_seq": list(self.stack_seq),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CallwatchThreadData:
+        if not isinstance(data, Mapping):
+            raise TypeError("CallwatchThreadData must be a mapping")
+        if "stack_counts" not in data or "stack_seq" not in data:
+            raise ValueError("CallwatchThreadData requires 'stack_counts' and 'stack_seq'")
+        return cls(stack_counts=data["stack_counts"], stack_seq=data["stack_seq"])
+
+
+@dataclass(frozen=True)
+class CallwatchData:
+    """Prepared per-thread callwatch features for a single execution run."""
+
+    thread_id2stack_sets: Mapping[ThreadId, CallwatchThreadData]
+
+    def __init__(
+        self,
+        thread_id2stack_sets: Mapping[ThreadId, CallwatchThreadData],
+    ) -> None:
+        if not isinstance(thread_id2stack_sets, Mapping):
+            raise TypeError("CallwatchData.thread_id2stack_sets must be a mapping")
+        clean: dict[ThreadId, CallwatchThreadData] = {}
+        for tid, tdata in thread_id2stack_sets.items():
+            if not is_valid_thread_id(tid):
+                raise TypeError(f"CallwatchData key must be ThreadId (int, int), got {tid!r}")
+            if not isinstance(tdata, CallwatchThreadData):
+                raise TypeError(
+                    f"CallwatchData value for {tid!r} must be CallwatchThreadData, "
+                    f"got {type(tdata).__name__}"
+                )
+            clean[tid] = tdata
+        object.__setattr__(self, "thread_id2stack_sets", clean)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "thread_id2stack_sets": {
+                format_thread_id(tid): self.thread_id2stack_sets[tid].to_dict()
+                for tid in sorted(self.thread_id2stack_sets)
+            }
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CallwatchData:
-        if not isinstance(data, Mapping) or "relative_file_path" not in data:
-            raise ValueError("CallwatchData requires 'relative_file_path'")
-        path = data["relative_file_path"]
-        if not isinstance(path, str):
-            raise TypeError("CallwatchData.relative_file_path must be str")
-        return cls(relative_file_path=path)
+        if not isinstance(data, Mapping) or "thread_id2stack_sets" not in data:
+            raise ValueError("CallwatchData requires 'thread_id2stack_sets'")
+        raw_map = data["thread_id2stack_sets"]
+        parsed: dict[ThreadId, CallwatchThreadData] = {}
+        if isinstance(raw_map, Mapping):
+            for raw_tid, raw_tdata in raw_map.items():
+                tid = parse_thread_id(raw_tid)
+                if tid in parsed:
+                    raise ValueError(f"Duplicate ThreadId {tid!r} in CallwatchData")
+                parsed[tid] = CallwatchThreadData.from_dict(raw_tdata)
+        elif isinstance(raw_map, list):
+            for idx, entry in enumerate(raw_map):
+                if not isinstance(entry, Mapping) or "thread_id" not in entry:
+                    raise ValueError(f"CallwatchData entry[{idx}] missing 'thread_id'")
+                tid = parse_thread_id(entry["thread_id"])
+                if tid in parsed:
+                    raise ValueError(f"Duplicate ThreadId {tid!r} in CallwatchData")
+                parsed[tid] = CallwatchThreadData.from_dict(entry)
+        else:
+            raise TypeError("CallwatchData.thread_id2stack_sets must be a mapping or list")
+        return cls(thread_id2stack_sets=parsed)
+
+
+@dataclass(frozen=True)
+class NsysRowId:
+    """Single-run nsys row identifier (`Oneof`: `$thread_id ThreadId | $raw_row_uid int`)."""
+
+    tag: Literal["thread_id", "raw_row_uid"]
+    value: ThreadId | int
+
+    def __post_init__(self) -> None:
+        if self.tag == "thread_id":
+            if not is_valid_thread_id(self.value):
+                raise TypeError(
+                    f"NsysRowId('thread_id') requires ThreadId (int, int), got {self.value!r}"
+                )
+        elif self.tag == "raw_row_uid":
+            if not is_strict_int(self.value):
+                raise TypeError(
+                    f"NsysRowId('raw_row_uid') requires strict int, got {self.value!r}"
+                )
+        else:
+            raise ValueError(f"Unsupported NsysRowId tag: {self.tag!r}")
+
+    @classmethod
+    def thread_id(cls, pid: int, tid: int) -> NsysRowId:
+        return cls(tag="thread_id", value=(pid, tid))
+
+    @classmethod
+    def from_thread_id(cls, tid: ThreadId) -> NsysRowId:
+        return cls(tag="thread_id", value=tid)
+
+    @classmethod
+    def raw_row_uid(cls, uid: int) -> NsysRowId:
+        return cls(tag="raw_row_uid", value=uid)
+
+    def as_thread_id(self) -> ThreadId | None:
+        if self.tag == "thread_id" and isinstance(self.value, tuple):
+            return self.value
+        return None
+
+    def to_key(self) -> str:
+        if self.tag == "thread_id":
+            assert isinstance(self.value, tuple)
+            return f"thread:{self.value[0]}:{self.value[1]}"
+        assert isinstance(self.value, int)
+        return f"raw:{self.value}"
+
+    def sort_key(self) -> tuple[int, int, int]:
+        if self.tag == "thread_id":
+            assert isinstance(self.value, tuple)
+            return (0, self.value[0], self.value[1])
+        assert isinstance(self.value, int)
+        return (1, self.value, 0)
+
+    @classmethod
+    def from_key(cls, raw: Any) -> NsysRowId:
+        if isinstance(raw, NsysRowId):
+            return raw
+        if isinstance(raw, Mapping):
+            has_tid = "thread_id" in raw
+            has_raw = "raw_row_uid" in raw
+            if has_tid == has_raw:
+                raise ValueError(
+                    f"NsysRowId object must specify exactly one of 'thread_id' or 'raw_row_uid': "
+                    f"{raw!r}"
+                )
+            if has_tid:
+                return cls.from_thread_id(parse_thread_id(raw["thread_id"]))
+            uid = raw["raw_row_uid"]
+            if not is_strict_int(uid):
+                raise ValueError(f"NsysRowId.raw_row_uid must be int, got {uid!r}")
+            return cls.raw_row_uid(uid)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s.startswith("thread:"):
+                return cls.from_thread_id(parse_thread_id(s[len("thread:") :]))
+            if s.startswith("raw:"):
+                try:
+                    return cls.raw_row_uid(int(s[len("raw:") :]))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid NsysRowId raw key: {raw!r}") from exc
+            return cls.from_thread_id(parse_thread_id(s))
+        raise ValueError(f"Invalid NsysRowId representation: {raw!r}")
 
 
 @dataclass(frozen=True)
 class NsysData:
-    """Single-run nsys data file path relative to `extra_data_root_dir`."""
+    """Prepared per-row nsys timeline data for a single execution run."""
 
-    relative_file_path: str
+    row2timeline_data: Mapping[NsysRowId, NsysTimelineData]
 
-    def to_dict(self) -> dict[str, Any]:
-        return {"relative_file_path": self.relative_file_path}
+    def __init__(
+        self,
+        row2timeline_data: Mapping[NsysRowId, Sequence[str]],
+    ) -> None:
+        if not isinstance(row2timeline_data, Mapping):
+            raise TypeError("NsysData.row2timeline_data must be a mapping")
+        clean: dict[NsysRowId, NsysTimelineData] = {}
+        for row_id, seq in row2timeline_data.items():
+            if not isinstance(row_id, NsysRowId):
+                raise TypeError(
+                    f"NsysData key must be NsysRowId, got {type(row_id).__name__}"
+                )
+            if not isinstance(seq, (list, tuple)):
+                raise TypeError(
+                    f"NsysData timeline for {row_id!r} must be a list or tuple, "
+                    f"got {type(seq).__name__}"
+                )
+            seq_tuple = tuple(seq)
+            for idx, item in enumerate(seq_tuple):
+                if not isinstance(item, str) or not item:
+                    raise ValueError(
+                        f"NsysData timeline[{idx}] for {row_id!r} must be non-empty str, "
+                        f"got {item!r}"
+                    )
+            clean[row_id] = seq_tuple
+        object.__setattr__(self, "row2timeline_data", clean)
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> NsysData:
-        if not isinstance(data, Mapping) or "relative_file_path" not in data:
-            raise ValueError("NsysData requires 'relative_file_path'")
-        path = data["relative_file_path"]
-        if not isinstance(path, str):
-            raise TypeError("NsysData.relative_file_path must be str")
-        return cls(relative_file_path=path)
-
-
-@dataclass(frozen=True)
-class ExecutedCodeDiffData:
-    """Source code diff text paired with its matching repomix source line count."""
-
-    code_diff: str
-    repomix_line_count: int
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.code_diff, str):
-            raise TypeError(
-                f"ExecutedCodeDiffData.code_diff must be str, got {type(self.code_diff).__name__}"
-            )
-        if not is_strict_int(self.repomix_line_count):
-            raise TypeError(
-                "ExecutedCodeDiffData.repomix_line_count must be int (not bool), "
-                f"got {type(self.repomix_line_count).__name__}"
-            )
-        if self.repomix_line_count < 0:
-            raise ValueError(
-                "ExecutedCodeDiffData.repomix_line_count must be non-negative, "
-                f"got {self.repomix_line_count!r}"
-            )
+    def thread_timelines(self) -> dict[ThreadId, NsysTimelineData]:
+        """Return only physical `$thread_id` rows (excluding `$raw_row_uid` reference rows)."""
+        result: dict[ThreadId, NsysTimelineData] = {}
+        for row_id, seq in self.row2timeline_data.items():
+            tid = row_id.as_thread_id()
+            if tid is not None:
+                result[tid] = seq
+        return result
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "code_diff": self.code_diff,
-            "repomix_line_count": self.repomix_line_count,
+            "row2timeline_data": {
+                row_id.to_key(): list(self.row2timeline_data[row_id])
+                for row_id in sorted(self.row2timeline_data, key=lambda r: r.sort_key())
+            }
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ExecutedCodeDiffData:
-        if not isinstance(data, Mapping):
-            raise TypeError("ExecutedCodeDiffData must be an object mapping")
-        if "code_diff" not in data or "repomix_line_count" not in data:
-            raise ValueError(
-                "ExecutedCodeDiffData requires both 'code_diff' and 'repomix_line_count'"
-            )
-        return cls(
-            code_diff=data["code_diff"],
-            repomix_line_count=data["repomix_line_count"],
-        )
-
-
-OptExecutedCodeDiffMixin = ExecutedCodeDiffData | None
+    def from_dict(cls, data: Mapping[str, Any]) -> NsysData:
+        if not isinstance(data, Mapping) or "row2timeline_data" not in data:
+            raise ValueError("NsysData requires 'row2timeline_data'")
+        raw_map = data["row2timeline_data"]
+        parsed: dict[NsysRowId, Sequence[str]] = {}
+        if isinstance(raw_map, Mapping):
+            for raw_key, raw_seq in raw_map.items():
+                row_id = NsysRowId.from_key(raw_key)
+                if row_id in parsed:
+                    raise ValueError(f"Duplicate NsysRowId {row_id!r} in NsysData")
+                parsed[row_id] = raw_seq
+        elif isinstance(raw_map, list):
+            for idx, entry in enumerate(raw_map):
+                if (
+                    not isinstance(entry, Mapping)
+                    or "row_id" not in entry
+                    or "timeline" not in entry
+                ):
+                    raise ValueError(
+                        f"NsysData entry[{idx}] requires 'row_id' and 'timeline'"
+                    )
+                row_id = NsysRowId.from_key(entry["row_id"])
+                if row_id in parsed:
+                    raise ValueError(f"Duplicate NsysRowId {row_id!r} in NsysData")
+                parsed[row_id] = entry["timeline"]
+        else:
+            raise TypeError("NsysData.row2timeline_data must be a mapping or list")
+        return cls(row2timeline_data=parsed)
 
 
 @dataclass(frozen=True)
 class AIInfraExecResult:
-    """Product of execution-data mixins for a single run (`OptExecutedCodeDiffMixin`)."""
+    """Product of execution-data mixins for a single run (`CallwatchExecMixin * NsysExecMixin`)."""
 
     callwatch: CallwatchData
     nsys: NsysData
-    code_diff: OptExecutedCodeDiffMixin = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.code_diff is not None and not isinstance(self.code_diff, ExecutedCodeDiffData):
+        if not isinstance(self.callwatch, CallwatchData):
             raise TypeError(
-                "AIInfraExecResult.code_diff must be ExecutedCodeDiffData or None, "
-                f"got {type(self.code_diff).__name__}"
+                f"AIInfraExecResult.callwatch must be CallwatchData, "
+                f"got {type(self.callwatch).__name__}"
             )
+        if not isinstance(self.nsys, NsysData):
+            raise TypeError(
+                f"AIInfraExecResult.nsys must be NsysData, got {type(self.nsys).__name__}"
+            )
+        if not isinstance(self.extra, Mapping):
+            raise TypeError("AIInfraExecResult.extra must be a mapping")
+
+    def candidate_thread_ids(self) -> tuple[ThreadId, ...]:
+        """Return sorted union of callwatch thread keys and nsys `$thread_id` row keys."""
+        tids: set[ThreadId] = set(self.callwatch.thread_id2stack_sets.keys())
+        tids.update(self.nsys.thread_timelines().keys())
+        return tuple(sorted(tids))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "callwatch": self.callwatch.to_dict(),
             "nsys": self.nsys.to_dict(),
         }
-        if self.code_diff is not None:
-            payload["code_diff"] = self.code_diff.to_dict()
-        else:
-            payload["no_code_diff"] = None
         if self.extra:
             payload["extra"] = dict(self.extra)
         return payload
@@ -347,79 +672,218 @@ class AIInfraExecResult:
         for key in ("callwatch", "nsys"):
             if key not in data:
                 raise ValueError(f"AIInfraExecResult missing required field {key!r}")
-
-        has_code_diff = "code_diff" in data and data["code_diff"] is not None
-        has_no_code_diff = "no_code_diff" in data
-        if has_code_diff and has_no_code_diff:
-            raise ValueError(
-                "AIInfraExecResult OptExecutedCodeDiffMixin cannot specify both "
-                "'code_diff' and 'no_code_diff'"
-            )
-        if has_no_code_diff and data["no_code_diff"] is not None:
-            raise ValueError("AIInfraExecResult.no_code_diff must be null (None)")
-
-        parsed_code_diff: OptExecutedCodeDiffMixin
-        if has_code_diff:
-            raw_cd = data["code_diff"]
-            if not isinstance(raw_cd, Mapping):
-                raise TypeError(
-                    "AIInfraExecResult.code_diff must be an ExecutedCodeDiffData object "
-                    "({'code_diff': str, 'repomix_line_count': int}) or null, "
-                    f"got {type(raw_cd).__name__}"
-                )
-            parsed_code_diff = ExecutedCodeDiffData.from_dict(raw_cd)
-        else:
-            parsed_code_diff = None
-
         extra_raw = data.get("extra", {})
         if not isinstance(extra_raw, Mapping):
             raise TypeError("AIInfraExecResult.extra must be a mapping")
         return cls(
             callwatch=CallwatchData.from_dict(data["callwatch"]),
             nsys=NsysData.from_dict(data["nsys"]),
-            code_diff=parsed_code_diff,
             extra=dict(extra_raw),
         )
 
 
-@dataclass(frozen=True)
-class AIInfraSimResult:
-    """Paired ground-truth and simulated run sequences for a single workload."""
+AIInfraSimResult = MultiRun[AIInfraExecResult]
 
-    ground_truth: tuple[AIInfraExecResult, ...]
-    simulated: tuple[AIInfraExecResult, ...]
+
+def multi_run_exec_result_from_dict(data: Mapping[str, Any]) -> MultiRun[AIInfraExecResult]:
+    """Deserialize `MultiRun[AIInfraExecResult]` from a JSON object."""
+    if not isinstance(data, Mapping):
+        raise TypeError("MultiRun must be a mapping")
+    gt_raw = data.get("ground_truth")
+    sim_raw = data.get("simulated")
+    if not isinstance(gt_raw, list) or not isinstance(sim_raw, list):
+        raise TypeError("MultiRun requires list fields 'ground_truth' and 'simulated'")
+    return MultiRun(
+        ground_truth=[AIInfraExecResult.from_dict(item) for item in gt_raw],
+        simulated=[AIInfraExecResult.from_dict(item) for item in sim_raw],
+    )
+
+
+@dataclass(frozen=True)
+class RunPairThreadMatch:
+    """One-to-one thread matching and overall distance between two runs."""
+
+    distance: float
+    thread_pairs: tuple[Pair[ThreadId], ...]
+    unmatched_first: tuple[ThreadId, ...]
+    unmatched_second: tuple[ThreadId, ...]
 
     def __init__(
         self,
-        ground_truth: Sequence[AIInfraExecResult],
-        simulated: Sequence[AIInfraExecResult],
+        distance: float,
+        thread_pairs: Sequence[Pair[ThreadId]],
+        unmatched_first: Sequence[ThreadId],
+        unmatched_second: Sequence[ThreadId],
     ) -> None:
-        object.__setattr__(self, "ground_truth", tuple(ground_truth))
-        object.__setattr__(self, "simulated", tuple(simulated))
+        if not is_strict_number(distance):
+            raise TypeError(
+                f"RunPairThreadMatch.distance must be numeric, got {type(distance).__name__}"
+            )
+        fdist = float(distance)
+        if not math.isfinite(fdist) or fdist < 0.0 or fdist > 1.0:
+            raise ValueError(
+                f"RunPairThreadMatch.distance must be within [0, 1], got {distance!r}"
+            )
+        pairs_tuple = tuple(thread_pairs)
+        seen_first: set[ThreadId] = set()
+        seen_second: set[ThreadId] = set()
+        for p in pairs_tuple:
+            if not isinstance(p, Pair) or not is_valid_thread_id(p.first) or not is_valid_thread_id(
+                p.second
+            ):
+                raise TypeError(f"RunPairThreadMatch pair must be Pair[ThreadId], got {p!r}")
+            if p.first in seen_first:
+                raise ValueError(f"Duplicate first ThreadId {p.first!r} in thread_pairs")
+            if p.second in seen_second:
+                raise ValueError(f"Duplicate second ThreadId {p.second!r} in thread_pairs")
+            seen_first.add(p.first)
+            seen_second.add(p.second)
+
+        u1_tuple = tuple(unmatched_first)
+        for tid in u1_tuple:
+            if not is_valid_thread_id(tid):
+                raise TypeError(f"unmatched_first element must be ThreadId, got {tid!r}")
+            if tid in seen_first:
+                raise ValueError(
+                    f"ThreadId {tid!r} duplicated between thread_pairs.first and unmatched_first"
+                )
+            seen_first.add(tid)
+
+        u2_tuple = tuple(unmatched_second)
+        for tid in u2_tuple:
+            if not is_valid_thread_id(tid):
+                raise TypeError(f"unmatched_second element must be ThreadId, got {tid!r}")
+            if tid in seen_second:
+                raise ValueError(
+                    f"ThreadId {tid!r} duplicated between thread_pairs.second and unmatched_second"
+                )
+            seen_second.add(tid)
+
+        object.__setattr__(self, "distance", fdist)
+        object.__setattr__(self, "thread_pairs", pairs_tuple)
+        object.__setattr__(self, "unmatched_first", u1_tuple)
+        object.__setattr__(self, "unmatched_second", u2_tuple)
+
+    def reversed(self) -> RunPairThreadMatch:
+        """Return exact reversed match without re-solving."""
+        return RunPairThreadMatch(
+            distance=self.distance,
+            thread_pairs=tuple(
+                sorted(
+                    (Pair(first=p.second, second=p.first) for p in self.thread_pairs),
+                    key=lambda p: (p.first, p.second),
+                )
+            ),
+            unmatched_first=self.unmatched_second,
+            unmatched_second=self.unmatched_first,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "ground_truth": [item.to_dict() for item in self.ground_truth],
-            "simulated": [item.to_dict() for item in self.simulated],
+            "distance": self.distance,
+            "thread_pairs": [p.to_dict(list) for p in self.thread_pairs],
+            "unmatched_first": [list(t) for t in self.unmatched_first],
+            "unmatched_second": [list(t) for t in self.unmatched_second],
         }
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> AIInfraSimResult:
-        if not isinstance(data, Mapping):
-            raise TypeError("AIInfraSimResult must be a mapping")
-        gt_raw = data.get("ground_truth")
-        sim_raw = data.get("simulated")
-        if not isinstance(gt_raw, list) or not isinstance(sim_raw, list):
-            raise TypeError("AIInfraSimResult requires list fields 'ground_truth' and 'simulated'")
-        return cls(
-            ground_truth=[AIInfraExecResult.from_dict(item) for item in gt_raw],
-            simulated=[AIInfraExecResult.from_dict(item) for item in sim_raw],
+
+@dataclass(frozen=True)
+class StarThreadMatrix:
+    """Intra-group star-aligned thread matrix for N runs."""
+
+    center_run_index: int
+    pairwise_distances: tuple[tuple[float, ...], ...]
+    run_thread_ids: tuple[tuple[ThreadId | None, ...], ...]
+
+    def __init__(
+        self,
+        center_run_index: int,
+        pairwise_distances: Sequence[Sequence[float]],
+        run_thread_ids: Sequence[Sequence[ThreadId | None]],
+    ) -> None:
+        if not is_strict_int(center_run_index) or center_run_index < 0:
+            raise ValueError(
+                f"StarThreadMatrix.center_run_index must be non-negative int, "
+                f"got {center_run_index!r}"
+            )
+        object.__setattr__(self, "center_run_index", center_run_index)
+        object.__setattr__(
+            self,
+            "pairwise_distances",
+            tuple(tuple(float(v) for v in row) for row in pairwise_distances),
         )
+        object.__setattr__(
+            self,
+            "run_thread_ids",
+            tuple(tuple(row) for row in run_thread_ids),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "center_run_index": self.center_run_index,
+            "pairwise_distances": [list(row) for row in self.pairwise_distances],
+            "run_thread_ids": [
+                [list(tid) if tid is not None else None for tid in row]
+                for row in self.run_thread_ids
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class MatchedThreadMatrix:
+    """Merged two-star thread matrix across ground-truth and simulated run groups."""
+
+    ground_truth_star: StarThreadMatrix
+    simulated_star: StarThreadMatrix
+    center_thread_pairs: tuple[Pair[ThreadId], ...]
+    thread_id_matrix: MultiRun[tuple[ThreadId | None, ...]]
+
+    def __init__(
+        self,
+        ground_truth_star: StarThreadMatrix,
+        simulated_star: StarThreadMatrix,
+        center_thread_pairs: Sequence[Pair[ThreadId]],
+        thread_id_matrix: MultiRun[Sequence[ThreadId | None]],
+    ) -> None:
+        object.__setattr__(self, "ground_truth_star", ground_truth_star)
+        object.__setattr__(self, "simulated_star", simulated_star)
+        object.__setattr__(self, "center_thread_pairs", tuple(center_thread_pairs))
+        object.__setattr__(
+            self,
+            "thread_id_matrix",
+            MultiRun(
+                ground_truth=[tuple(r) for r in thread_id_matrix.ground_truth],
+                simulated=[tuple(r) for r in thread_id_matrix.simulated],
+            ),
+        )
+
+    @property
+    def num_columns(self) -> int:
+        if not self.thread_id_matrix.ground_truth:
+            return 0
+        return len(self.thread_id_matrix.ground_truth[0])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ground_truth_star": self.ground_truth_star.to_dict(),
+            "simulated_star": self.simulated_star.to_dict(),
+            "center_thread_pairs": [p.to_dict(list) for p in self.center_thread_pairs],
+            "thread_id_matrix": {
+                "ground_truth": [
+                    [list(tid) if tid is not None else None for tid in row]
+                    for row in self.thread_id_matrix.ground_truth
+                ],
+                "simulated": [
+                    [list(tid) if tid is not None else None for tid in row]
+                    for row in self.thread_id_matrix.simulated
+                ],
+            },
+        }
 
 
 @dataclass(frozen=True)
 class GTAndSim(Generic[T]):
-    """One simulated run paired with the full ordered ground-truth reference pool."""
+    """One simulated thread feature paired with all N ground-truth reference thread features."""
 
     ground_truth: tuple[T, ...]
     compared: T
@@ -430,89 +894,230 @@ class GTAndSim(Generic[T]):
 
 
 @dataclass(frozen=True)
-class CompareCase(Generic[T]):
-    """Comparison branch (`Oneof`: `gt_and_sim`, `ground_truths`, `simulated`)."""
+class ThreadwiseComparableCase(Generic[T]):
+    """Per-column or pre-match thread comparison branch (`Oneof`)."""
 
-    tag: CompareCaseTag
-    payload: GTAndSim[T] | tuple[T, ...]
-
-    @classmethod
-    def ground_truths(cls, runs: Sequence[T]) -> CompareCase[T]:
-        return cls(tag="ground_truths", payload=tuple(runs))
+    tag: ThreadwiseComparableCaseTag
+    payload: GTAndSim[T | None] | tuple[T | None, ...] | Pair[T]
 
     @classmethod
-    def simulated(cls, runs: Sequence[T]) -> CompareCase[T]:
-        return cls(tag="simulated", payload=tuple(runs))
+    def ground_truths(cls, items: Sequence[T | None]) -> ThreadwiseComparableCase[T]:
+        return cls(tag="ground_truths", payload=tuple(items))
 
     @classmethod
-    def gt_and_sim(cls, pair: GTAndSim[T]) -> CompareCase[T]:
+    def simulated(cls, items: Sequence[T | None]) -> ThreadwiseComparableCase[T]:
+        return cls(tag="simulated", payload=tuple(items))
+
+    @classmethod
+    def gt_and_sim(cls, pair: GTAndSim[T | None]) -> ThreadwiseComparableCase[T]:
         return cls(tag="gt_and_sim", payload=pair)
 
-    def as_group(self) -> tuple[T, ...]:
+    @classmethod
+    def to_be_matched_gt(cls, pair: Pair[T]) -> ThreadwiseComparableCase[T]:
+        return cls(tag="to_be_matched_gt", payload=pair)
+
+    @classmethod
+    def to_be_matched_sim(cls, pair: Pair[T]) -> ThreadwiseComparableCase[T]:
+        return cls(tag="to_be_matched_sim", payload=pair)
+
+    @classmethod
+    def to_be_matched_gt_and_sim(cls, pair: Pair[T]) -> ThreadwiseComparableCase[T]:
+        return cls(tag="to_be_matched_gt_and_sim", payload=pair)
+
+    def as_group(self) -> tuple[T | None, ...]:
         if self.tag not in ("ground_truths", "simulated") or not isinstance(self.payload, tuple):
-            raise TypeError(f"CompareCase({self.tag!r}) is not a group branch")
+            raise TypeError(f"ThreadwiseComparableCase({self.tag!r}) is not a group branch")
         return self.payload
 
-    def as_gt_and_sim(self) -> GTAndSim[T]:
+    def as_gt_and_sim(self) -> GTAndSim[T | None]:
         if self.tag != "gt_and_sim" or not isinstance(self.payload, GTAndSim):
-            raise TypeError(f"CompareCase({self.tag!r}) is not a gt_and_sim branch")
+            raise TypeError(f"ThreadwiseComparableCase({self.tag!r}) is not a gt_and_sim branch")
+        return self.payload
+
+    def as_pair(self) -> Pair[T]:
+        if self.tag not in TO_BE_MATCHED_TAGS or not isinstance(self.payload, Pair):
+            raise TypeError(
+                f"ThreadwiseComparableCase({self.tag!r}) is not a to_be_matched pair branch"
+            )
         return self.payload
 
 
-def flatten_compare_case(case: CompareCase[T]) -> tuple[list[T], CompareCase[int]]:
-    """Flatten a `CompareCase[T]` into `(flat_list, index_case)` (`FlattenCompareCase`).
+@dataclass(frozen=True)
+class ComparableCase(Generic[T]):
+    """Top-level comparable case (`$thread_matched` columns or `$thread_unmatched` pair)."""
 
-    Each index in the returned `CompareCase[int]` is the position of the corresponding
-    element in `flat_list`, establishing a bijection between flattened outputs and the
-    original `CompareCase` structure without losing branch or reference boundaries.
-    """
-    if case.tag == "ground_truths":
-        items = list(case.as_group())
-        return items, CompareCase.ground_truths(list(range(len(items))))
-    if case.tag == "simulated":
-        items = list(case.as_group())
-        return items, CompareCase.simulated(list(range(len(items))))
-    pair = case.as_gt_and_sim()
-    gt_items = list(pair.ground_truth)
-    flat = [*gt_items, pair.compared]
-    index_case = CompareCase.gt_and_sim(
-        GTAndSim(
-            ground_truth=list(range(len(gt_items))),
-            compared=len(gt_items),
+    tag: ComparableCaseTag
+    payload: Mapping[int, ThreadwiseComparableCase[T]] | ThreadwiseComparableCase[T]
+
+    @classmethod
+    def thread_matched(
+        cls,
+        columns: Mapping[int, ThreadwiseComparableCase[T]],
+    ) -> ComparableCase[T]:
+        for col_idx, case in columns.items():
+            if not is_strict_int(col_idx) or col_idx < 0:
+                raise ValueError(f"Matched column index must be non-negative int, got {col_idx!r}")
+            if not isinstance(case, ThreadwiseComparableCase):
+                raise TypeError("thread_matched values must be ThreadwiseComparableCase")
+            if case.tag in TO_BE_MATCHED_TAGS:
+                raise ValueError(
+                    f"thread_matched column {col_idx} cannot use pre-match branch {case.tag!r}"
+                )
+        return cls(tag="thread_matched", payload=dict(columns))
+
+    @classmethod
+    def thread_unmatched(cls, case: ThreadwiseComparableCase[T]) -> ComparableCase[T]:
+        if not isinstance(case, ThreadwiseComparableCase):
+            raise TypeError("thread_unmatched requires ThreadwiseComparableCase")
+        if case.tag not in TO_BE_MATCHED_TAGS:
+            raise ValueError(
+                f"thread_unmatched requires a to_be_matched_* branch, got {case.tag!r}"
+            )
+        return cls(tag="thread_unmatched", payload=case)
+
+    def as_thread_matched(self) -> Mapping[int, ThreadwiseComparableCase[T]]:
+        if self.tag != "thread_matched" or not isinstance(self.payload, Mapping):
+            raise TypeError(f"ComparableCase({self.tag!r}) is not thread_matched")
+        return self.payload
+
+    def as_thread_unmatched(self) -> ThreadwiseComparableCase[T]:
+        if self.tag != "thread_unmatched" or not isinstance(
+            self.payload, ThreadwiseComparableCase
+        ):
+            raise TypeError(f"ComparableCase({self.tag!r}) is not thread_unmatched")
+        return self.payload
+
+
+@dataclass(frozen=True)
+class FlattenedComparableCase(Generic[T]):
+    """Flattened non-None items plus structural `ComparableCase[int]` index map."""
+
+    data: tuple[T, ...]
+    indexes: ComparableCase[int]
+
+
+def _flatten_threadwise(
+    case: ThreadwiseComparableCase[T],
+    data: list[T],
+) -> ThreadwiseComparableCase[int]:
+    if case.tag in ("ground_truths", "simulated"):
+        idx_list: list[int | None] = []
+        for item in case.as_group():
+            if item is None:
+                idx_list.append(None)
+            else:
+                idx_list.append(len(data))
+                data.append(item)
+        return (
+            ThreadwiseComparableCase.ground_truths(idx_list)
+            if case.tag == "ground_truths"
+            else ThreadwiseComparableCase.simulated(idx_list)
         )
-    )
-    return flat, index_case
+    if case.tag == "gt_and_sim":
+        gt_sim = case.as_gt_and_sim()
+        gt_idxs: list[int | None] = []
+        for item in gt_sim.ground_truth:
+            if item is None:
+                gt_idxs.append(None)
+            else:
+                gt_idxs.append(len(data))
+                data.append(item)
+        if gt_sim.compared is None:
+            comp_idx: int | None = None
+        else:
+            comp_idx = len(data)
+            data.append(gt_sim.compared)
+        return ThreadwiseComparableCase.gt_and_sim(GTAndSim(gt_idxs, comp_idx))
+
+    pair = case.as_pair()
+    first_idx = len(data)
+    data.append(pair.first)
+    second_idx = len(data)
+    data.append(pair.second)
+    return ThreadwiseComparableCase(tag=case.tag, payload=Pair(first=first_idx, second=second_idx))
 
 
-def unflatten_compare_case(
-    items: Sequence[U],
-    index_case: CompareCase[int],
-) -> CompareCase[U]:
-    """Reconstruct a `CompareCase[U]` from a flattened sequence and `FlattenCompareCase` indices."""
-    if index_case.tag == "ground_truths":
-        return CompareCase.ground_truths([items[idx] for idx in index_case.as_group()])
-    if index_case.tag == "simulated":
-        return CompareCase.simulated([items[idx] for idx in index_case.as_group()])
-    pair = index_case.as_gt_and_sim()
-    return CompareCase.gt_and_sim(
-        GTAndSim(
-            ground_truth=[items[idx] for idx in pair.ground_truth],
-            compared=items[pair.compared],
+def _unflatten_threadwise(
+    data: Sequence[U],
+    index_case: ThreadwiseComparableCase[int],
+) -> ThreadwiseComparableCase[U]:
+    if index_case.tag in ("ground_truths", "simulated"):
+        restored: list[U | None] = [
+            None if idx is None else data[idx] for idx in index_case.as_group()
+        ]
+        return (
+            ThreadwiseComparableCase.ground_truths(restored)
+            if index_case.tag == "ground_truths"
+            else ThreadwiseComparableCase.simulated(restored)
         )
+    if index_case.tag == "gt_and_sim":
+        gt_sim = index_case.as_gt_and_sim()
+        restored_gt: list[U | None] = [
+            None if idx is None else data[idx] for idx in gt_sim.ground_truth
+        ]
+        restored_comp: U | None = None if gt_sim.compared is None else data[gt_sim.compared]
+        return ThreadwiseComparableCase.gt_and_sim(GTAndSim(restored_gt, restored_comp))
+
+    pair = index_case.as_pair()
+    return ThreadwiseComparableCase(
+        tag=index_case.tag,
+        payload=Pair(first=data[pair.first], second=data[pair.second]),
     )
 
 
+def flatten_comparable_case(case: ComparableCase[T]) -> FlattenedComparableCase[T]:
+    """Flatten non-None items from `ComparableCase[T]`, preserving `None` positions in `indexes`."""
+    data: list[T] = []
+    if case.tag == "thread_matched":
+        cols = case.as_thread_matched()
+        idx_cols: dict[int, ThreadwiseComparableCase[int]] = {}
+        for col_idx in sorted(cols):
+            idx_cols[col_idx] = _flatten_threadwise(cols[col_idx], data)
+        return FlattenedComparableCase(
+            data=tuple(data),
+            indexes=ComparableCase.thread_matched(idx_cols),
+        )
+    unmatched = case.as_thread_unmatched()
+    idx_unmatched = _flatten_threadwise(unmatched, data)
+    return FlattenedComparableCase(
+        data=tuple(data),
+        indexes=ComparableCase.thread_unmatched(idx_unmatched),
+    )
+
+
+def unflatten_comparable_case(
+    data: Sequence[U],
+    indexes: ComparableCase[int],
+) -> ComparableCase[U]:
+    """Restore a `ComparableCase[U]` from flattened `data` and `indexes`."""
+    if indexes.tag == "thread_matched":
+        idx_cols = indexes.as_thread_matched()
+        restored_cols = {
+            col_idx: _unflatten_threadwise(data, idx_cols[col_idx])
+            for col_idx in sorted(idx_cols)
+        }
+        return ComparableCase.thread_matched(restored_cols)
+    return ComparableCase.thread_unmatched(
+        _unflatten_threadwise(data, indexes.as_thread_unmatched())
+    )
+
+
+MatchRunPair = Callable[[Pair[AIInfraExecResult]], RunPairThreadMatch]
+CustomMatcher = Callable[[MultiRun[AIInfraExecResult]], MatchedThreadMatrix]
+ThreadMatcher = BuiltinThreadMatcherName | CustomMatcher | None
 CustomMetric = Callable[[Sequence[ComparableFeature]], MetricValue]
-ExtractFeature = Callable[[CompareCase[AIInfraExecResult], str], CompareCase[ComparableFeature]]
 CalcMetric = BuiltinCalcMetricName | CustomMetric
+ThreadFeatureGetter = Callable[[AIInfraExecResult, ThreadId], ComparableFeature | None]
 
 
 @dataclass(frozen=True)
 class MetricFunction:
-    """Extractor and metric computation rule for a single general metric."""
+    """Thread matching configuration and thread-level metric rule for a single metric."""
 
-    extractor: ExtractFeature
-    calc_metric: CalcMetric
+    thread_matcher: ThreadMatcher = None
+    calc_metric: CalcMetric = "FeaturewiseGini"
+    feature_getter: ThreadFeatureGetter | None = None
+    missing_thread_value: MetricValue | None = None
 
 
 @dataclass(frozen=True)
@@ -545,12 +1150,13 @@ class EvaluatorSpec:
 
 @dataclass(frozen=True)
 class MetricRunSample:
-    """All reference candidates and selected best value for one simulated run."""
+    """All reference candidates, per-thread candidate values, and selected best value."""
 
     simulated_index: int
     ground_truth_index: int
     candidates: tuple[MetricValue, ...]
     best_value: MetricValue
+    candidate_thread_values: tuple[tuple[MetricValue | None, ...], ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -558,6 +1164,10 @@ class MetricRunSample:
             "ground_truth_index": self.ground_truth_index,
             "candidates": [c.to_dict() for c in self.candidates],
             "best_value": self.best_value.to_dict(),
+            "candidate_thread_values": [
+                [val.to_dict() if val is not None else None for val in row]
+                for row in self.candidate_thread_values
+            ],
         }
 
 
@@ -595,7 +1205,7 @@ class TotalScoreSamples:
 
 @dataclass(frozen=True)
 class MetricEvaluation:
-    """All intra-group and comparison outputs for one metric, plus all-metric total scores."""
+    """All intra-group, per-thread, matched-thread, and comparison outputs for one metric."""
 
     metric_id: MetricId
     ground_truth_value: MetricValue
@@ -605,6 +1215,9 @@ class MetricEvaluation:
     ground_truth_total_score: DotResult
     simulated_total_score: DotResult
     comparison_total_scores: TotalScoreSamples
+    matched_threads: MatchedThreadMatrix
+    ground_truth_thread_values: tuple[MetricValue | None, ...]
+    simulated_thread_values: tuple[MetricValue | None, ...]
     ground_truth_scalar_mean: float | None = None
     simulated_scalar_mean: float | None = None
 
@@ -620,6 +1233,13 @@ class MetricEvaluation:
             "comparison_total_scores": self.comparison_total_scores.to_dict(),
             "ground_truth_scalar_mean": self.ground_truth_scalar_mean,
             "simulated_scalar_mean": self.simulated_scalar_mean,
+            "matched_threads": self.matched_threads.to_dict(),
+            "ground_truth_thread_values": [
+                v.to_dict() if v is not None else None for v in self.ground_truth_thread_values
+            ],
+            "simulated_thread_values": [
+                v.to_dict() if v is not None else None for v in self.simulated_thread_values
+            ],
         }
 
 

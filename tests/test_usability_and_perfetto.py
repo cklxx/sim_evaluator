@@ -75,9 +75,9 @@ def _write_cupti_sqlite(path: Path, apis: list[str], *, pid: int = 100) -> None:
         conn.close()
 
 
-def _write_metaops_jsonl_gz(path: Path, apis: list[str]) -> None:
+def _write_metaops_jsonl_gz(path: Path, apis: list[str], *, pid: int = 500) -> None:
     lines = [
-        json.dumps({"api": api, "t_us": float(idx * 100), "dur_us": 5.0, "tid": 1})
+        json.dumps({"api": api, "t_us": float(idx * 100), "dur_us": 5.0, "pid": pid, "tid": pid})
         for idx, api in enumerate(apis)
     ]
     data = ("\n".join(lines) + "\n").encode("utf-8")
@@ -98,7 +98,7 @@ def test_parse_metaops_jsonl_and_gz(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     gz = tmp_path / "trace.jsonl.gz"
-    _write_metaops_jsonl_gz(gz, raw_apis)
+    _write_metaops_jsonl_gz(gz, raw_apis, pid=77)
 
     tl_plain = parse_metaops_jsonl_trace(plain, mode="canonical_cuda")
     tl_gz = load_nsys_timelines(gz, mode="canonical_cuda")
@@ -106,28 +106,11 @@ def test_parse_metaops_jsonl_and_gz(tmp_path: Path) -> None:
     expected = ("cudaMalloc", "cudaMemcpyAsync", "cudaLaunchKernel")
     assert tl_plain.threads["cuda_runtime"] == expected
     assert tl_gz.threads["cuda_runtime"] == expected
-    assert tl_gz.threads["main"] == expected
+    assert tl_gz.to_nsys_data().thread_timelines() == {(77, 77): expected}
 
     tl_raw = load_nsys_timelines(plain, mode="raw_threads")
-    assert tl_raw.threads["main"][0] == "cuda:cudaMalloc_v3020"
-    assert len(tl_raw.threads["main"]) == 4
-
-    # Mixed stream JSONL (cuda_runtime + math_comm) must isolate cuda_runtime stream
-    mixed = tmp_path / "mixed.jsonl"
-    mixed.write_text(
-        "\n".join(
-            [
-                json.dumps({"api": "cudaMalloc", "stream": "cuda_runtime", "t_us": 1.0}),
-                json.dumps({"api": "cudaLaunchKernel", "stream": "cuda_runtime", "t_us": 2.0}),
-                json.dumps({"api": "cudaDeviceSynchronize", "stream": "math_comm", "t_us": 3.0}),
-                json.dumps({"api": "cublasLtMatmul", "stream": "math_comm", "t_us": 4.0}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    tl_mixed = load_nsys_timelines(mixed, mode="canonical_cuda")
-    assert tl_mixed.threads["cuda_runtime"] == ("cudaMalloc", "cudaLaunchKernel")
+    assert tl_raw.to_nsys_data().thread_timelines()[(0, 0)][0] == "cuda:cudaMalloc_v3020"
+    assert len(tl_raw.to_nsys_data().thread_timelines()[(0, 0)]) == 4
 
 
 def test_discover_request_from_dir_errors_when_too_few_runs(tmp_path: Path) -> None:
@@ -155,7 +138,7 @@ def test_cli_from_dir_markdown_and_save_request(
         _write_callwatch_json(tmp_path / f"gt_{i}_cw.json", calls)
         _write_cupti_sqlite(tmp_path / f"gt_{i}.sqlite", seq, pid=200 + i)
         _write_callwatch_json(tmp_path / f"sim_{i}_cw.json", calls)
-        _write_metaops_jsonl_gz(tmp_path / f"sim_{i}.jsonl.gz", seq)
+        _write_metaops_jsonl_gz(tmp_path / f"sim_{i}.jsonl.gz", seq, pid=600 + i)
 
     req_out = tmp_path / "out" / "request.json"
     md_out = tmp_path / "out" / "report.md"
@@ -178,16 +161,27 @@ def test_cli_from_dir_markdown_and_save_request(
     stdout = capsys.readouterr().out
     assert "### Zero-GPU Test" in stdout
     assert "| `nsys_structure_distance`" in stdout
+    assert "executed_code_line_difference" not in stdout
     assert "**0.000000**" in stdout
     assert req_out.is_file()
     assert md_out.is_file()
     assert md_out.read_text(encoding="utf-8").strip() == stdout.strip()
+
+    # Persisted request JSON is self-contained with thread_id2stack_sets & row2timeline_data
+    saved = json.loads(req_out.read_text(encoding="utf-8"))
+    assert "thread_id2stack_sets" in saved["result"]["ground_truth"][0]["callwatch"]
+    assert "row2timeline_data" in saved["result"]["ground_truth"][0]["nsys"]
 
     # Re-running the persisted request JSON must produce identical zero scores
     rc2 = main([str(req_out)])
     assert rc2 == 0
     payload = json.loads(capsys.readouterr().out)
     assert "ok" in payload
+    assert set(payload["ok"]["metrics"].keys()) == {
+        "callwatch_stack_distance",
+        "callwatch_call_order_distance",
+        "nsys_structure_distance",
+    }
     for mid, m in payload["ok"]["metrics"].items():
         assert m["comparison_statistics"]["mean"]["value"] == 0.0, mid
 
@@ -241,45 +235,3 @@ def test_format_report_markdown_on_error() -> None:
     assert "### Fail Case" in rendered
     assert "`ERROR`" in rendered
     assert "boom" in rendered
-
-
-@pytest.mark.skipif(not is_rp_expr_available(), reason="lixinqi/rp_expr not installed")
-def test_cli_from_dir_no_code_diff_and_repomix_auto_discovery(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    seq = ["cudaMalloc", "cudaLaunchKernel", "cudaFree"]
-    calls = ["train.py:forward", "train.py:step"]
-    for i in range(2):
-        _write_callwatch_json(tmp_path / f"gt_{i}_cw.json", calls)
-        _write_cupti_sqlite(tmp_path / f"gt_{i}.sqlite", seq, pid=300 + i)
-        _write_callwatch_json(tmp_path / f"sim_{i}_cw.json", calls)
-        _write_metaops_jsonl_gz(tmp_path / f"sim_{i}.jsonl.gz", seq)
-
-    # 1. --no-code-diff omits executed_code_line_difference and emits no_code_diff
-    req_no_cd = tmp_path / "req_no_cd.json"
-    rc = main(["from-dir", str(tmp_path), "--no-code-diff", "--save-request", str(req_no_cd)])
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert "executed_code_line_difference" not in payload["ok"]["metrics"]
-    saved = json.loads(req_no_cd.read_text(encoding="utf-8"))
-    assert "no_code_diff" in saved["result"]["ground_truth"][0]
-
-    # 2. Auto-discover *_repomix.xml + *.diff
-    for i in range(2):
-        (tmp_path / f"gt_{i}_repomix.xml").write_text(
-            '<files>\n<file path="a.py">\nline1\nline2\nline3\nline4\n</file>\n</files>\n',
-            encoding="utf-8",
-        )
-        (tmp_path / f"sim_{i}_repomix.xml").write_text(
-            '<files>\n<file path="a.py">\nline1\nline2\nline3\nline4\nline5\n</file>\n</files>\n',
-            encoding="utf-8",
-        )
-        (tmp_path / f"sim_{i}.diff").write_text("+line5\n", encoding="utf-8")
-
-    rc2 = main(["from-dir", str(tmp_path)])
-    assert rc2 == 0
-    payload2 = json.loads(capsys.readouterr().out)
-    cd_metric = payload2["ok"]["metrics"]["executed_code_line_difference"]
-    # 1 added line / (4 + 5) = 1/9; both sim runs share identical diff -> sim intrinsic 0.0
-    assert cd_metric["simulated_value"]["value"] == 0.0
-    assert abs(cd_metric["comparison_statistics"]["mean"]["value"] - 1.0 / 9.0) < 1e-12

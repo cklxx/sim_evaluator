@@ -1,4 +1,4 @@
-"""CLI for `evaluate_general_metrics`, directory discovery, and Perfetto export."""
+"""CLI for `evaluate_general_metrics`, directory preparation, and Perfetto export."""
 
 from __future__ import annotations
 
@@ -14,18 +14,42 @@ from .evaluator import evaluate_general_metrics
 from .perfetto import export_perfetto_comparison
 from .registry import default_evaluator_methods
 from .reporting import (
+    DEFAULT_METRIC_IDS,
     discover_request_from_dir,
     format_report_markdown,
     write_request_json,
 )
 from .rp_expr_adapter import RpExprAdapter
-from .types import AIInfraSimResult, EvaluationOutcome, EvaluatorSpec
+from .types import (
+    BUILTIN_THREAD_MATCHER_NAMES,
+    AIInfraExecResult,
+    BuiltinThreadMatcherName,
+    EvaluationOutcome,
+    EvaluatorSpec,
+    MultiRun,
+    multi_run_exec_result_from_dict,
+)
+
+
+def _validate_matcher_name(raw: Any, *, field_name: str) -> BuiltinThreadMatcherName | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in BUILTIN_THREAD_MATCHER_NAMES:
+        raise ValueError(
+            f"{field_name!r} must be one of {sorted(BUILTIN_THREAD_MATCHER_NAMES)}, got {raw!r}"
+        )
+    return cast(BuiltinThreadMatcherName, raw)
 
 
 def load_evaluation_request(
     input_path: str | Path,
-) -> tuple[AIInfraSimResult, EvaluatorSpec, str, str | None, NsysParseMode]:
-    """Load `(result, spec, extra_data_root_dir, nsys_thread_name, nsys_mode)` from JSON."""
+) -> tuple[
+    MultiRun[AIInfraExecResult],
+    EvaluatorSpec,
+    BuiltinThreadMatcherName | None,
+    BuiltinThreadMatcherName | None,
+]:
+    """Load `(result, spec, thread_matcher, nsys_matcher)` from a prepared request JSON."""
     path = Path(input_path)
     raw: Any = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
@@ -34,56 +58,40 @@ def load_evaluation_request(
     if "result" not in raw or "spec" not in raw:
         raise ValueError("Input JSON must contain 'result' and 'spec' objects")
 
-    result = AIInfraSimResult.from_dict(raw["result"])
+    result = multi_run_exec_result_from_dict(raw["result"])
     spec = EvaluatorSpec.from_dict(raw["spec"])
-
-    root_raw = raw.get("extra_data_root_dir", ".")
-    if not isinstance(root_raw, str) or not root_raw.strip():
-        raise ValueError("'extra_data_root_dir' must be a non-empty string")
-    root_path = Path(root_raw)
-    if not root_path.is_absolute():
-        root_path = (path.parent / root_path).resolve()
-
-    thread_name = raw.get("nsys_thread_name")
-    if thread_name is not None and (not isinstance(thread_name, str) or not thread_name):
-        raise ValueError("'nsys_thread_name' must be a non-empty string when provided")
-
-    mode_raw = raw.get("nsys_mode", "raw_threads")
-    if not isinstance(mode_raw, str) or mode_raw not in VALID_NSYS_PARSE_MODES:
-        raise ValueError(
-            f"'nsys_mode' must be one of {sorted(VALID_NSYS_PARSE_MODES)}, got {mode_raw!r}"
-        )
-    nsys_mode = cast(NsysParseMode, mode_raw)
-
-    return result, spec, str(root_path), thread_name, nsys_mode
+    thread_matcher = _validate_matcher_name(raw.get("thread_matcher"), field_name="thread_matcher")
+    nsys_matcher = _validate_matcher_name(raw.get("nsys_matcher"), field_name="nsys_matcher")
+    return result, spec, thread_matcher, nsys_matcher
 
 
 def run_from_json(
     input_path: str | Path,
     *,
-    extra_data_root_dir_override: str | None = None,
-    nsys_thread_override: str | None = None,
-    nsys_mode_override: NsysParseMode | None = None,
+    thread_matcher_override: BuiltinThreadMatcherName | None = None,
+    nsys_matcher_override: BuiltinThreadMatcherName | None = None,
     rp_expr_adapter: RpExprAdapter | None = None,
 ) -> EvaluationOutcome:
-    """Parse an input JSON file and execute `evaluate_general_metrics`."""
+    """Parse a prepared input JSON file and execute `evaluate_general_metrics`."""
     try:
-        result, spec, root_dir, thread_name, nsys_mode = load_evaluation_request(input_path)
+        result, spec, thread_matcher, nsys_matcher = load_evaluation_request(input_path)
     except Exception as exc:
         return EvaluationOutcome.err(f"{type(exc).__name__}: {exc}")
 
-    resolved_root = extra_data_root_dir_override or root_dir
-    resolved_thread = nsys_thread_override if nsys_thread_override is not None else thread_name
-    resolved_mode = nsys_mode_override if nsys_mode_override is not None else nsys_mode
+    resolved_matcher = (
+        thread_matcher_override if thread_matcher_override is not None else thread_matcher
+    )
+    resolved_nsys_matcher = (
+        nsys_matcher_override if nsys_matcher_override is not None else nsys_matcher
+    )
     methods = default_evaluator_methods(
-        nsys_thread_name=resolved_thread,
-        nsys_mode=resolved_mode,
+        thread_matcher=resolved_matcher,
+        nsys_matcher=resolved_nsys_matcher,
     )
     return evaluate_general_metrics(
         result=result,
         spec=spec,
         methods=methods,
-        extra_data_root_dir=resolved_root,
         rp_expr_adapter=rp_expr_adapter,
     )
 
@@ -91,47 +99,41 @@ def run_from_json(
 def run_from_dir(
     data_dir: str | Path,
     *,
-    metric_ids: tuple[str, ...] | None = None,
+    metric_ids: tuple[str, ...] = DEFAULT_METRIC_IDS,
     weights: tuple[float, ...] | None = None,
     nsys_mode: NsysParseMode | None = None,
-    nsys_thread: str | None = None,
-    repomix_line_count: int = 0,
-    include_code_diff: bool = True,
+    thread_matcher: BuiltinThreadMatcherName | None = None,
+    nsys_matcher: BuiltinThreadMatcherName | None = None,
     save_request_path: str | Path | None = None,
     rp_expr_adapter: RpExprAdapter | None = None,
 ) -> EvaluationOutcome:
-    """Auto-discover `gt_i` and `sim_i` traces in `data_dir` and evaluate."""
+    """Auto-discover `gt_i` and `sim_i` traces in `data_dir`, prepare per-thread data, and eval."""
     try:
-        result, spec, root_dir, resolved_thread, resolved_mode = discover_request_from_dir(
+        result, spec, _resolved_mode = discover_request_from_dir(
             data_dir,
             metric_ids=metric_ids,
             weights=weights,
             nsys_mode=nsys_mode,
-            nsys_thread_name=nsys_thread,
-            repomix_line_count=repomix_line_count,
-            include_code_diff=include_code_diff,
         )
         if save_request_path is not None:
             write_request_json(
                 save_request_path,
                 result=result,
                 spec=spec,
-                extra_data_root_dir=root_dir,
-                nsys_mode=resolved_mode,
-                nsys_thread_name=resolved_thread,
+                thread_matcher=thread_matcher,
+                nsys_matcher=nsys_matcher,
             )
     except Exception as exc:
         return EvaluationOutcome.err(f"{type(exc).__name__}: {exc}")
 
     methods = default_evaluator_methods(
-        nsys_thread_name=resolved_thread,
-        nsys_mode=resolved_mode,
+        thread_matcher=thread_matcher,
+        nsys_matcher=nsys_matcher,
     )
     return evaluate_general_metrics(
         result=result,
         spec=spec,
         methods=methods,
-        extra_data_root_dir=root_dir,
         rp_expr_adapter=rp_expr_adapter,
     )
 
@@ -161,10 +163,25 @@ def _add_output_format_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_matcher_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--thread-matcher",
+        choices=sorted(BUILTIN_THREAD_MATCHER_NAMES),
+        default=None,
+        help="Default built-in two-star ThreadMatcher (default: MatchThreadByStackSet).",
+    )
+    parser.add_argument(
+        "--nsys-matcher",
+        choices=sorted(BUILTIN_THREAD_MATCHER_NAMES),
+        default=None,
+        help="Optional ThreadMatcher override for nsys_structure_distance.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sim-evaluator",
-        description="Evaluate AI Infra simulation runs using general-purpose metrics.",
+        description="Evaluate AI Infra simulation runs using thread-aligned general metrics.",
         epilog=(
             "Additional subcommands:\n"
             "  sim-evaluator from-dir <dir> [--format markdown] [--nsys-mode canonical_cuda]\n"
@@ -174,24 +191,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "input_json",
-        help="Path to the evaluation request JSON containing 'spec' and 'result'.",
+        help="Path to the prepared evaluation request JSON containing 'spec' and 'result'.",
     )
-    parser.add_argument(
-        "--extra-data-root-dir",
-        default=None,
-        help="Override extra_data_root_dir from input JSON.",
-    )
-    parser.add_argument(
-        "--nsys-thread",
-        default=None,
-        help="Logical thread name to select from multi-thread nsys traces (e.g. 'cuda_runtime').",
-    )
-    parser.add_argument(
-        "--nsys-mode",
-        choices=sorted(VALID_NSYS_PARSE_MODES),
-        default=None,
-        help="NSYS SQLite/.nsys-rep parse mode: 'raw_threads' (default) or 'canonical_cuda'.",
-    )
+    _add_matcher_args(parser)
     _add_output_format_args(parser)
     return parser
 
@@ -199,16 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
 def _build_from_dir_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sim-evaluator from-dir",
-        description="Auto-discover gt_i / sim_i traces in a directory and evaluate.",
+        description="Auto-discover gt_i / sim_i traces, align threads, and evaluate.",
     )
     parser.add_argument(
         "data_dir",
         help="Directory containing gt_0..N-1 and sim_0..N-1 callwatch and nsys trace files.",
-    )
-    parser.add_argument(
-        "--nsys-thread",
-        default=None,
-        help="Logical thread name to select (defaults to 'cuda_runtime' in canonical_cuda mode).",
     )
     parser.add_argument(
         "--nsys-mode",
@@ -219,19 +216,9 @@ def _build_from_dir_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--save-request",
         default=None,
-        help="Optional path to persist the auto-generated request JSON.",
+        help="Optional path to persist the prepared rev-3075 request JSON.",
     )
-    parser.add_argument(
-        "--repomix-lines",
-        type=int,
-        default=0,
-        help="Fallback repomix source line count when no *_repomix.* files are present.",
-    )
-    parser.add_argument(
-        "--no-code-diff",
-        action="store_true",
-        help="Omit executed_code_line_difference and emit no_code_diff on runs.",
-    )
+    _add_matcher_args(parser)
     _add_output_format_args(parser)
     return parser
 
@@ -307,9 +294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcome = run_from_dir(
             args.data_dir,
             nsys_mode=cast(NsysParseMode | None, args.nsys_mode),
-            nsys_thread=args.nsys_thread,
-            repomix_line_count=args.repomix_lines,
-            include_code_diff=not args.no_code_diff,
+            thread_matcher=cast(BuiltinThreadMatcherName | None, args.thread_matcher),
+            nsys_matcher=cast(BuiltinThreadMatcherName | None, args.nsys_matcher),
             save_request_path=args.save_request,
         )
         return _emit_outcome(
@@ -342,9 +328,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_args)
     outcome = run_from_json(
         args.input_json,
-        extra_data_root_dir_override=args.extra_data_root_dir,
-        nsys_thread_override=args.nsys_thread,
-        nsys_mode_override=cast(NsysParseMode | None, args.nsys_mode),
+        thread_matcher_override=cast(BuiltinThreadMatcherName | None, args.thread_matcher),
+        nsys_matcher_override=cast(BuiltinThreadMatcherName | None, args.nsys_matcher),
     )
     return _emit_outcome(
         outcome,

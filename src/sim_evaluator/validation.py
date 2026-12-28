@@ -1,25 +1,30 @@
-"""Runtime input validation (`ValidateEvaluationInputs`) per formal spec."""
+"""Runtime input validation (`ValidateEvaluationInputs`) per rev 3075 thread-aligned spec."""
 
 from __future__ import annotations
 
 import math
 import posixpath
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 from .types import (
     BUILTIN_CALC_METRIC_NAMES,
+    BUILTIN_THREAD_MATCHER_NAMES,
     AIInfraExecResult,
-    AIInfraSimResult,
     CallwatchData,
+    CallwatchThreadData,
     EvaluatorSpec,
-    ExecutedCodeDiffData,
     MetricFunction,
     MetricId,
+    MetricValue,
+    MultiRun,
     NsysData,
+    NsysRowId,
     ValidationResult,
     is_strict_int,
     is_strict_number,
+    is_valid_thread_id,
 )
 
 WEIGHT_SUM_ABS_TOL = 1e-9
@@ -38,9 +43,7 @@ def normalize_relative_path(raw_path: str, *, field_name: str) -> str:
         raise ValueError(f"{field_name} must be a relative path, got {raw_path!r}")
     normalized = posixpath.normpath(raw_path)
     if normalized in (".", "..") or normalized.startswith("../") or normalized.startswith("/"):
-        raise ValueError(
-            f"{field_name} must stay within extra_data_root_dir, got {raw_path!r}"
-        )
+        raise ValueError(f"{field_name} must stay within root dir, got {raw_path!r}")
     return normalized
 
 
@@ -56,23 +59,21 @@ def validate_metric_id(metric_id: object, *, position: str) -> str | None:
 
 
 def validate_evaluation_inputs(
-    result: AIInfraSimResult,
+    result: MultiRun[AIInfraExecResult],
     spec: EvaluatorSpec,
     methods: Mapping[MetricId, MetricFunction] | None = None,
 ) -> ValidationResult:
-    """Validate AIInfraSimResult, EvaluatorSpec, and (optionally) EvaluatorMethods coverage.
+    """Validate `MultiRun[AIInfraExecResult]`, `EvaluatorSpec`, and `EvaluatorMethods`.
 
-    Returns ``ValidationResult.ok()`` if all pre-extraction runtime constraints hold,
+    Returns ``ValidationResult.ok()`` if all pre-matching runtime constraints hold,
     or ``ValidationResult.err(reason)`` describing the first detected violation.
     """
-    if not isinstance(result, AIInfraSimResult):
+    if not isinstance(result, MultiRun):
         return ValidationResult.err(
-            f"result must be AIInfraSimResult, got {type(result).__name__}"
+            f"result must be MultiRun[AIInfraExecResult], got {type(result).__name__}"
         )
     if not isinstance(spec, EvaluatorSpec):
-        return ValidationResult.err(
-            f"spec must be EvaluatorSpec, got {type(spec).__name__}"
-        )
+        return ValidationResult.err(f"spec must be EvaluatorSpec, got {type(spec).__name__}")
 
     n_gt = len(result.ground_truth)
     n_sim = len(result.simulated)
@@ -84,9 +85,6 @@ def validate_evaluation_inputs(
         return ValidationResult.err(
             f"ground_truth and simulated must each have at least 2 runs (N >= 2), got N={n_sim}"
         )
-
-    seen_callwatch_paths: dict[str, str] = {}
-    seen_nsys_paths: dict[str, str] = {}
 
     for group_name, runs in (
         ("ground_truth", result.ground_truth),
@@ -102,59 +100,43 @@ def validate_evaluation_inputs(
                 return ValidationResult.err(
                     f"{loc}.callwatch must be CallwatchData, got {type(run.callwatch).__name__}"
                 )
+            for tid, tdata in run.callwatch.thread_id2stack_sets.items():
+                if not is_valid_thread_id(tid):
+                    return ValidationResult.err(
+                        f"{loc}.callwatch contains invalid ThreadId {tid!r}"
+                    )
+                if not isinstance(tdata, CallwatchThreadData):
+                    return ValidationResult.err(
+                        f"{loc}.callwatch[{tid!r}] must be CallwatchThreadData"
+                    )
+                for skey, cnt in tdata.stack_counts.items():
+                    if not isinstance(skey, str) or not skey:
+                        return ValidationResult.err(
+                            f"{loc}.callwatch[{tid!r}] has invalid stack key {skey!r}"
+                        )
+                    if not is_strict_int(cnt) or cnt < 1:
+                        return ValidationResult.err(
+                            f"{loc}.callwatch[{tid!r}][{skey!r}] count must be positive int"
+                        )
+                if dict(Counter(tdata.stack_seq)) != dict(tdata.stack_counts):
+                    return ValidationResult.err(
+                        f"{loc}.callwatch[{tid!r}] stack_seq counts disagree with stack_counts"
+                    )
+
             if not isinstance(run.nsys, NsysData):
                 return ValidationResult.err(
                     f"{loc}.nsys must be NsysData, got {type(run.nsys).__name__}"
                 )
-            if run.code_diff is not None:
-                if not isinstance(run.code_diff, ExecutedCodeDiffData):
+            for row_id, seq in run.nsys.row2timeline_data.items():
+                if not isinstance(row_id, NsysRowId):
                     return ValidationResult.err(
-                        f"{loc}.code_diff must be ExecutedCodeDiffData or None, "
-                        f"got {type(run.code_diff).__name__}"
+                        f"{loc}.nsys contains invalid row key {row_id!r}"
                     )
-                if not isinstance(run.code_diff.code_diff, str):
-                    return ValidationResult.err(
-                        f"{loc}.code_diff.code_diff must be str, "
-                        f"got {type(run.code_diff.code_diff).__name__}"
-                    )
-                if (
-                    not is_strict_int(run.code_diff.repomix_line_count)
-                    or run.code_diff.repomix_line_count < 0
-                ):
-                    return ValidationResult.err(
-                        f"{loc}.code_diff.repomix_line_count must be a non-negative int, "
-                        f"got {run.code_diff.repomix_line_count!r}"
-                    )
-
-            try:
-                cw_norm = normalize_relative_path(
-                    run.callwatch.relative_file_path,
-                    field_name=f"{loc}.callwatch.relative_file_path",
-                )
-            except ValueError as exc:
-                return ValidationResult.err(str(exc))
-
-            if cw_norm in seen_callwatch_paths:
-                return ValidationResult.err(
-                    f"Duplicate callwatch relative_file_path {cw_norm!r} at {loc} "
-                    f"(already used by {seen_callwatch_paths[cw_norm]})"
-                )
-            seen_callwatch_paths[cw_norm] = loc
-
-            try:
-                nsys_norm = normalize_relative_path(
-                    run.nsys.relative_file_path,
-                    field_name=f"{loc}.nsys.relative_file_path",
-                )
-            except ValueError as exc:
-                return ValidationResult.err(str(exc))
-
-            if nsys_norm in seen_nsys_paths:
-                return ValidationResult.err(
-                    f"Duplicate nsys relative_file_path {nsys_norm!r} at {loc} "
-                    f"(already used by {seen_nsys_paths[nsys_norm]})"
-                )
-            seen_nsys_paths[nsys_norm] = loc
+                for ev_idx, ev in enumerate(seq):
+                    if not isinstance(ev, str) or not ev:
+                        return ValidationResult.err(
+                            f"{loc}.nsys[{row_id!r}][{ev_idx}] must be non-empty str"
+                        )
 
     if len(spec.metric_ids) == 0:
         return ValidationResult.err("spec.metric_ids must be non-empty")
@@ -213,10 +195,19 @@ def validate_evaluation_inputs(
                     f"methods[{metric_id!r}] must be MetricFunction, "
                     f"got {type(metric_fn).__name__}"
                 )
-            if not callable(metric_fn.extractor):
-                return ValidationResult.err(
-                    f"methods[{metric_id!r}].extractor must be callable"
-                )
+            matcher = metric_fn.thread_matcher
+            if matcher is not None:
+                if isinstance(matcher, str):
+                    if matcher not in BUILTIN_THREAD_MATCHER_NAMES:
+                        return ValidationResult.err(
+                            f"methods[{metric_id!r}].thread_matcher {matcher!r} is not a valid "
+                            f"built-in ThreadMatcher ({sorted(BUILTIN_THREAD_MATCHER_NAMES)})"
+                        )
+                elif not callable(matcher):
+                    return ValidationResult.err(
+                        f"methods[{metric_id!r}].thread_matcher must be built-in name, callable, "
+                        "or None"
+                    )
             calc = metric_fn.calc_metric
             if isinstance(calc, str):
                 if calc not in BUILTIN_CALC_METRIC_NAMES:
@@ -227,6 +218,12 @@ def validate_evaluation_inputs(
             elif not callable(calc):
                 return ValidationResult.err(
                     f"methods[{metric_id!r}].calc_metric must be a built-in name or callable"
+                )
+            if metric_fn.missing_thread_value is not None and not isinstance(
+                metric_fn.missing_thread_value, MetricValue
+            ):
+                return ValidationResult.err(
+                    f"methods[{metric_id!r}].missing_thread_value must be MetricValue or None"
                 )
 
     return ValidationResult.ok()

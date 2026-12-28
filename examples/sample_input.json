@@ -1,40 +1,196 @@
 {
-  "extra_data_root_dir": "sample_data",
-  "nsys_thread_name": "execute",
+  "thread_matcher": "MatchThreadByStackSet",
   "spec": {
     "metric_ids": [
       "callwatch_stack_distance",
       "callwatch_call_order_distance",
-      "nsys_structure_distance",
-      "executed_code_line_difference"
+      "nsys_structure_distance"
     ],
-    "weights": [0.25, 0.25, 0.25, 0.25]
+    "weights": [0.4, 0.3, 0.3]
   },
   "result": {
     "ground_truth": [
       {
-        "callwatch": {"relative_file_path": "gt_0_callwatch.json"},
-        "nsys": {"relative_file_path": "gt_0_nsys.json"},
-        "code_diff": {"code_diff": "", "repomix_line_count": 20}
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "1000:1000": {
+              "stack_counts": {
+                "run_step -> forward": 2,
+                "run_step -> backward": 2,
+                "run_step -> save": 1
+              },
+              "stack_seq": [
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> save"
+              ]
+            },
+            "1000:1001": {
+              "stack_counts": {
+                "worker -> load_batch": 2
+              },
+              "stack_seq": [
+                "worker -> load_batch",
+                "worker -> load_batch"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:1000:1000": [
+              "cudaMalloc",
+              "cudaMemcpyAsync",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:1000:1001": [
+              "osrt:pread",
+              "osrt:pread"
+            ],
+            "raw:9001": [
+              "gpu:kernel_summary"
+            ]
+          }
+        }
       },
       {
-        "callwatch": {"relative_file_path": "gt_1_callwatch.json"},
-        "nsys": {"relative_file_path": "gt_1_nsys.json"},
-        "code_diff": {"code_diff": "", "repomix_line_count": 20}
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "1010:1010": {
+              "stack_counts": {
+                "run_step -> forward": 2,
+                "run_step -> backward": 2,
+                "run_step -> save": 1
+              },
+              "stack_seq": [
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> save"
+              ]
+            },
+            "1010:1011": {
+              "stack_counts": {
+                "worker -> load_batch": 2
+              },
+              "stack_seq": [
+                "worker -> load_batch",
+                "worker -> load_batch"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:1010:1010": [
+              "cudaMalloc",
+              "cudaMemcpyAsync",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:1010:1011": [
+              "osrt:pread",
+              "osrt:pread"
+            ]
+          }
+        }
       }
     ],
     "simulated": [
       {
-        "callwatch": {"relative_file_path": "sim_0_callwatch.json"},
-        "nsys": {"relative_file_path": "sim_0_nsys.json"},
-        "code_diff": {"code_diff": "", "repomix_line_count": 20}
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "2000:2000": {
+              "stack_counts": {
+                "run_step -> forward": 2,
+                "run_step -> backward": 2,
+                "run_step -> save": 1
+              },
+              "stack_seq": [
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> save"
+              ]
+            },
+            "2000:2001": {
+              "stack_counts": {
+                "worker -> load_batch": 2
+              },
+              "stack_seq": [
+                "worker -> load_batch",
+                "worker -> load_batch"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:2000:2000": [
+              "cudaMalloc",
+              "cudaMemcpyAsync",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:2000:2001": [
+              "osrt:pread",
+              "osrt:pread"
+            ]
+          }
+        }
       },
       {
-        "callwatch": {"relative_file_path": "sim_1_callwatch.json"},
-        "nsys": {"relative_file_path": "sim_1_nsys.json"},
-        "code_diff": {
-          "code_diff": "--- a/runner.py\n+++ b/runner.py\n@@ -1,2 +1,3 @@\n def step():\n+    use_mock = True\n     return 0\n",
-          "repomix_line_count": 21
+        "callwatch": {
+          "thread_id2stack_sets": {
+            "2010:2010": {
+              "stack_counts": {
+                "run_step -> forward": 3,
+                "run_step -> backward": 2,
+                "run_step -> save": 1
+              },
+              "stack_seq": [
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> forward",
+                "run_step -> backward",
+                "run_step -> forward",
+                "run_step -> save"
+              ]
+            },
+            "2010:2011": {
+              "stack_counts": {
+                "worker -> load_batch": 2
+              },
+              "stack_seq": [
+                "worker -> load_batch",
+                "worker -> load_batch"
+              ]
+            }
+          }
+        },
+        "nsys": {
+          "row2timeline_data": {
+            "thread:2010:2010": [
+              "cudaMalloc",
+              "cudaMemcpyAsync",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaLaunchKernel",
+              "cudaStreamSynchronize"
+            ],
+            "thread:2010:2011": [
+              "osrt:pread",
+              "osrt:pread"
+            ]
+          }
         }
       }
     ]
