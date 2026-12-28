@@ -238,6 +238,48 @@ class TestNsysAdapterAndPreparation:
         assert exec_res.callwatch.thread_id2stack_sets[(1000, 1001)] == CallwatchThreadData.empty()
         assert exec_res.callwatch.thread_id2stack_sets[(1000, 1002)] == CallwatchThreadData.empty()
 
+    def test_prepare_exec_result_with_explicit_callwatch_pid_tid_completes_union(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "run.sqlite"
+        _create_synthetic_nsys_sqlite(db_path)
+        cw_path = tmp_path / "run_cw.json"
+        cw_path.write_text(
+            json.dumps(
+                {
+                    "format": "callwatch/1",
+                    "hits": [
+                        {
+                            "index": 1,
+                            "count": 2,
+                            "pid": 1000,
+                            "tid": 1000,
+                            "frames": [_frame("a.py", "/a.py", 1, "main", "a")],
+                        },
+                        {
+                            "index": 2,
+                            "count": 1,
+                            "pid": 1000,
+                            "tid": 1099,
+                            "frames": [_frame("bg.py", "/bg.py", 5, "report", "bg")],
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        exec_res = prepare_exec_result_from_files(cw_path, db_path, nsys_mode="raw_threads")
+        assert exec_res.candidate_thread_ids() == (
+            (1000, 1000),
+            (1000, 1001),
+            (1000, 1002),
+            (1000, 1099),
+        )
+        assert exec_res.callwatch.thread_id2stack_sets[(1000, 1000)].stack_counts == {"main": 2}
+        assert exec_res.callwatch.thread_id2stack_sets[(1000, 1099)].stack_counts == {"report": 1}
+        assert exec_res.callwatch.thread_id2stack_sets[(1000, 1001)] == CallwatchThreadData.empty()
+        assert exec_res.nsys.thread_timelines()[(1000, 1099)] == ()
+
     def test_registry_allows_registering_extra_general_metric(self) -> None:
         methods = default_evaluator_methods()
         methods.register(

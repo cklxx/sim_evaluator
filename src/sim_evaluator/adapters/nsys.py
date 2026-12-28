@@ -947,18 +947,54 @@ def prepare_exec_result_from_files(
 ) -> AIInfraExecResult:
     """Prepare a single-run `AIInfraExecResult` on a shared `(pid, tid)` domain from raw files.
 
-    When `callwatch_path` is a single-thread `callwatch/1` report lacking OS `pid`/`tid`
-    metadata and `align_single_thread_callwatch=True`, its data is aligned onto the primary
-    `nsys` thread (`tid == pid`, else largest `nsys` thread) and any remaining C++-only `nsys`
-    threads (e.g. autograd worker) receive an explicit empty `CallwatchThreadData.empty()`.
+    - When `callwatch_path` carries explicit OS `(pid, tid)` identifiers (e.g.
+      `callwatch/1` with per-hit `pid`/`tid`) and `target_pid` is not specified,
+      the matching process is selected in `nsys` automatically when present, and
+      both sides populate genuine empty features (`CallwatchThreadData.empty()` /
+      `()`) for real OS threads observed only by the other modality (such as a
+      C++-only `autograd` worker or a Python-only background thread).
+    - When `callwatch_path` is a legacy single-thread `callwatch/1` report lacking
+      OS `pid`/`tid` metadata and `align_single_thread_callwatch=True`, its data
+      is aligned onto the primary `nsys` thread (`tid == pid`, else largest `nsys`
+      thread) and remaining C++-only `nsys` threads receive
+      `CallwatchThreadData.empty()`.
     """
-    nsys_data = load_nsys_data(
-        nsys_path,
-        mode=nsys_mode,
-        target_pid=target_pid,
-        rank_index=rank_index,
-    )
     parsed_cw = parse_callwatch_report(callwatch_path)
+
+    resolved_target_pid = target_pid
+    if resolved_target_pid is None and parsed_cw.has_explicit_thread_ids:
+        cw_pids = {pid for pid, _tid in parsed_cw.per_thread if pid > 0}
+        if len(cw_pids) == 1:
+            candidate_pid = next(iter(cw_pids))
+            probe = load_nsys_data(
+                nsys_path,
+                mode=nsys_mode,
+                target_pid=candidate_pid,
+                rank_index=rank_index,
+            )
+            if probe.thread_timelines():
+                nsys_data = probe
+            else:
+                nsys_data = load_nsys_data(
+                    nsys_path,
+                    mode=nsys_mode,
+                    target_pid=None,
+                    rank_index=rank_index,
+                )
+        else:
+            nsys_data = load_nsys_data(
+                nsys_path,
+                mode=nsys_mode,
+                target_pid=None,
+                rank_index=rank_index,
+            )
+    else:
+        nsys_data = load_nsys_data(
+            nsys_path,
+            mode=nsys_mode,
+            target_pid=resolved_target_pid,
+            rank_index=rank_index,
+        )
 
     nsys_threads = nsys_data.thread_timelines()
     if (
@@ -979,7 +1015,17 @@ def prepare_exec_result_from_files(
                 aligned_cw[other_tid] = CallwatchThreadData.empty()
         cw_data = CallwatchData(thread_id2stack_sets=aligned_cw)
     else:
-        cw_data = CallwatchData(thread_id2stack_sets=parsed_cw.per_thread)
+        cw_map: dict[ThreadId, CallwatchThreadData] = dict(parsed_cw.per_thread)
+        for tid in sorted(nsys_threads):
+            cw_map.setdefault(tid, CallwatchThreadData.empty())
+        cw_data = CallwatchData(thread_id2stack_sets=cw_map)
+
+        missing_nsys_tids = [tid for tid in sorted(cw_map) if tid not in nsys_threads]
+        if missing_nsys_tids:
+            nsys_rows = dict(nsys_data.row2timeline_data)
+            for tid in missing_nsys_tids:
+                nsys_rows[NsysRowId.from_thread_id(tid)] = ()
+            nsys_data = NsysData(row2timeline_data=nsys_rows)
 
     return AIInfraExecResult(callwatch=cw_data, nsys=nsys_data)
 
